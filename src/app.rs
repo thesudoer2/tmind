@@ -4850,6 +4850,7 @@ mod tests {
             &mut export,
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
         ));
+        let _ = std::fs::remove_file("colour-map.md");
 
         let mut theme = ThemePickerState {
             names: Theme::all_names()

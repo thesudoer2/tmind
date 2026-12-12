@@ -1,0 +1,87 @@
+# Example mindmap configuration.
+#
+# Copy this file to:
+#   ~/.config/mindmap/config.toml
+# or pass it with:
+#   mindmap --config /path/to/config.toml
+#
+# Every field is optional; omitted fields use the defaults shown below.
+
+# Built-in theme: catppuccin, dracula, nord, gruvbox, dark, light, terminal.
+# Use "custom" to apply the [custom_theme] overrides at the end of this file.
+theme = "catppuccin"
+
+# Spatial layout: "balanced", "ltr", "rtl", or "ttb".
+layout = "balanced"
+
+# Mouse capture. Set false to keep native terminal text selection.
+mouse = true
+
+# Debounced automatic saving and manual Ctrl+S both remain available.
+autosave = true
+autosave_delay_ms = 1200
+
+# Previous revisions kept per map (0 disables backups).
+backup_retention = 10
+
+# Undo/redo history depth.
+history_limit = 100
+
+# Canvas spacing and node sizing.
+horizontal_gap = 6
+vertical_gap = 1
+node_max_width = 34
+
+# Optional overlays.
+show_minimap = false
+description_panel = false
+
+# Color capability: "auto", "true_color", "ansi256", "ansi16".
+color_mode = "auto"
+
+# ---------------------------------------------------------------------------
+# Shortcut overrides
+# ---------------------------------------------------------------------------
+# Values may be a single string or an array. Supplying a key for an action
+# replaces all of that action's default bindings. Use "Ctrl", "Alt", "Shift",
+# "Meta", arrow names, F-keys, Space, Esc, etc. Multi-key sequences are
+# space-separated, e.g. "z c".
+#
+# Run `mindmap` and open Help (?) to see the effective shortcuts, or check
+# stderr at startup for conflicts such as duplicate or prefix sequences.
+[keys]
+# save = "Ctrl+S"
+# help = ["?", "F1"]
+# new_map = "n"
+# add_child = "Tab"
+# toggle_fold = "Space"
+# fold_subtree = "z c"
+# unfold_subtree = "z o"
+# fold_all = "z M"
+# unfold_all = "z R"
+# home = "q"
+# export = "Ctrl+E"
+
+# ---------------------------------------------------------------------------
+# Custom theme overrides
+# ---------------------------------------------------------------------------
+# Uncomment [custom_theme] and set theme = "custom" to use these values.
+# Colors accept #RRGGBB. Any omitted color is taken from `base`.
+#
+# [custom_theme]
+# base = "catppuccin"
+# background = "#1e1e2e"
+# surface = "#313244"
+# surface_alt = "#45475a"
+# foreground = "#cdd6f4"
+# muted = "#7f849c"
+# accent = "#89b4fa"
+# selection = "#f5e0dc"
+# selection_bg = "#585b70"
+# border = "#6c7086"
+# root = "#f9e2af"
+# connection = "#74c7ec"
+# success = "#a6e3a1"
+# warning = "#f9e2af"
+# danger = "#f38ba8"
+# palette = ["#89b4fa", "#a6e3a1", "#fab387", "#cba6f7", "#94e2d5", "#f38ba8"]
