@@ -535,7 +535,7 @@ mod tests {
     #[test]
     fn freemind_import_gets_fresh_ids() {
         let map = import_str(freemind_xml(), ImportFormat::Freemind).unwrap();
-        assert!(map.nodes.keys().all(|id| *id != map.root_id || true));
+        map.validate().unwrap();
         // Parse the same content twice: ids must differ.
         let second = import_str(freemind_xml(), ImportFormat::Freemind).unwrap();
         assert_ne!(map.id, second.id);

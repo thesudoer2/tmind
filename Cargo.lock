@@ -526,26 +526,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
-name = "tmind"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "clap",
- "crossterm",
- "directories",
- "ratatui",
- "roxmltree",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "toml",
- "unicode-segmentation",
- "unicode-width 0.2.0",
- "uuid",
-]
-
-[[package]]
 name = "mio"
 version = "1.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -921,6 +901,26 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "tmind"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "clap",
+ "crossterm",
+ "directories",
+ "ratatui",
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "toml",
+ "unicode-segmentation",
+ "unicode-width 0.2.0",
+ "uuid",
 ]
 
 [[package]]
