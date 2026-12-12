@@ -659,4 +659,244 @@ mod tests {
         );
         imported.validate().unwrap();
     }
+
+    #[test]
+    fn formats_detect_extensions_and_sniff_odd_names() {
+        assert_eq!(ImportFormat::NativeJson.label(), "native JSON");
+        assert_eq!(ImportFormat::Markdown.label(), "Markdown");
+        assert_eq!(ImportFormat::Freemind.label(), "FreeMind XML");
+        assert_eq!(
+            ImportFormat::from_path(Path::new("x.JSON")),
+            Some(ImportFormat::NativeJson)
+        );
+        for name in ["x.md", "x.markdown", "x.txt", "x.text"] {
+            assert_eq!(
+                ImportFormat::from_path(Path::new(name)),
+                Some(ImportFormat::Markdown)
+            );
+        }
+        assert_eq!(
+            ImportFormat::from_path(Path::new("x.mm")),
+            Some(ImportFormat::Freemind)
+        );
+        assert_eq!(ImportFormat::from_path(Path::new("x.png")), None);
+        assert_eq!(ImportFormat::from_path(Path::new("noext")), None);
+        assert_eq!(
+            detect_format(Path::new("x.unknown"), "  {\"x\": 1}").unwrap(),
+            ImportFormat::NativeJson
+        );
+        assert_eq!(
+            detect_format(Path::new("x.unknown"), "<map/>").unwrap(),
+            ImportFormat::Freemind
+        );
+        assert!(detect_format(Path::new("x.unknown"), "plain text").is_err());
+    }
+
+    #[test]
+    fn import_path_reads_detects_and_rejects_bad_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut map = MindMap::new("Disk map");
+        map.add_child_direct(map.root_id, "Disk child").unwrap();
+        let json_path = dir.path().join("disk.json");
+        std::fs::write(
+            &json_path,
+            crate::storage::MapFile::new(map).to_json().unwrap(),
+        )
+        .unwrap();
+        let loaded = import_path(&json_path).unwrap();
+        assert_eq!(loaded.name, "Disk map");
+        assert_eq!(loaded.node_count(), 2);
+
+        let sniffed = dir.path().join("sniffed.data");
+        std::fs::write(&sniffed, "{\"format\": \"mindmap\", \"map\": {}}").unwrap();
+        assert!(import_path(&sniffed).is_err());
+
+        let binary = dir.path().join("binary.json");
+        std::fs::write(&binary, [0xff, 0xfe, 0x00]).unwrap();
+        let err = import_path(&binary).unwrap_err().to_string();
+        assert!(err.contains("UTF-8"), "{err}");
+
+        let missing = dir.path().join("missing.json");
+        assert!(import_path(&missing).is_err());
+
+        let oversized = dir.path().join("huge.json");
+        let file = std::fs::File::create(&oversized).unwrap();
+        file.set_len(MAX_IMPORT_BYTES + 1).unwrap();
+        let err = import_path(&oversized).unwrap_err().to_string();
+        assert!(err.contains("larger than"), "{err}");
+    }
+
+    #[test]
+    fn finalize_fills_missing_names_and_root_titles() {
+        let mut map = MindMap::new("");
+        let root = map.root_id;
+        map.nodes.get_mut(&root).unwrap().title = "   ".into();
+        map.name.clear();
+        let imported = finalize(map).unwrap();
+        assert_eq!(imported.name, "Imported mind map");
+        assert_eq!(imported.root().title, "Central idea");
+        assert!(imported.root().parent_id.is_none());
+        imported.validate().unwrap();
+
+        let json = r#"{"format":"not-mindmap"}"#;
+        assert!(import_str(json, ImportFormat::NativeJson).is_err());
+    }
+
+    #[test]
+    fn freemind_defaults_colors_and_plain_notes() {
+        let xml = r##"<map version="1.0.1">
+  <node BACKGROUND_COLOR="#123456">
+    <richcontent TYPE="NOTE"><html><body>Plain body text</body></html></richcontent>
+    <node TEXT="None color" COLOR="none"/>
+    <node TEXT="Folded" FOLDED="TRUE"/>
+    <node TEXT="Empty rich"><richcontent TYPE="NOTE"><html><body>   </body></html></richcontent></node>
+  </node>
+</map>"##;
+        let map = import_str(xml, ImportFormat::Freemind).unwrap();
+        assert_eq!(map.root().title, "Untitled");
+        assert_eq!(map.name, "Untitled");
+        assert_eq!(map.color, NodeColor::Named(NamedColor::Cyan));
+        assert!(map.root().description.as_deref() == Some("Plain body text"));
+        let none = map
+            .nodes
+            .values()
+            .find(|node| node.title == "None color")
+            .unwrap();
+        assert!(none.style.foreground.is_none());
+        let folded = map
+            .nodes
+            .values()
+            .find(|node| node.title == "Folded")
+            .unwrap();
+        assert!(folded.collapsed);
+        let empty = map
+            .nodes
+            .values()
+            .find(|node| node.title == "Empty rich")
+            .unwrap();
+        assert!(empty.description.is_none());
+    }
+
+    #[test]
+    fn freemind_rejects_excessive_nesting() {
+        let document = roxmltree::Document::parse("<map><node TEXT=\"x\"/></map>").unwrap();
+        let node = document
+            .descendants()
+            .find(|node| node.has_tag_name("node"))
+            .unwrap();
+        let mut counter = 0;
+        let mut nodes = HashMap::new();
+        let err = parse_freemind_node(node, None, MAX_DEPTH + 1, &mut counter, &mut nodes)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("nested more than"), "{err}");
+    }
+
+    #[test]
+    fn markdown_helpers_handle_links_emphasis_and_bullets() {
+        assert_eq!(clean_markdown(" **bold** _em_ `code` "), "bold em code");
+        assert_eq!(clean_markdown("[label](https://example.com)"), "label");
+        assert_eq!(clean_markdown("a [broken]( link"), "a [broken]( link");
+        assert_eq!(clean_markdown("plain\ttext"), "plain text");
+
+        assert_eq!(parse_heading("# One"), Some((1, "One")));
+        assert_eq!(parse_heading("###### Six"), Some((6, "Six")));
+        assert_eq!(parse_heading("####### Seven"), None);
+        assert_eq!(parse_heading("#NoSpace"), None);
+        assert_eq!(parse_heading("plain"), None);
+
+        let (columns, rest) = leading_columns("\t  text");
+        assert_eq!(columns, 6);
+        assert_eq!(rest, "text");
+        assert_eq!(parse_bullet("  - item"), Some((2, "item")));
+        assert_eq!(parse_bullet("* item"), Some((0, "item")));
+        assert_eq!(parse_bullet("+ item"), Some((0, "item")));
+        assert_eq!(parse_bullet("1. item"), Some((0, "item")));
+        assert_eq!(parse_bullet("2) item"), Some((0, "item")));
+        assert_eq!(parse_bullet("42 item"), None);
+        assert_eq!(parse_bullet("plain"), None);
+    }
+
+    #[test]
+    fn markdown_code_fences_second_h1_and_description_edges() {
+        let markdown = r#"```
+# Not a heading
+- Not a bullet
+~~~
+
+# First
+
+"""   
+
+## Section
+Some prose.
+### Deeper
+- item one
+  > first note
+  > second note
+- item two
+- [ ] task
+
+# Second H1
+- nested
+"#;
+        let map = import_str(markdown, ImportFormat::Markdown).unwrap();
+        assert_eq!(map.name, "First");
+        assert_eq!(map.root().title, "First");
+        let first = map
+            .nodes
+            .values()
+            .find(|node| node.title == "item one")
+            .unwrap();
+        assert_eq!(
+            first.description.as_deref(),
+            Some("first note\nsecond note")
+        );
+        assert!(map.nodes.values().any(|node| node.title == "Second H1"));
+        assert!(map.nodes.values().any(|node| node.title == "Section"));
+        assert!(map.nodes.values().any(|node| node.title == "Deeper"));
+        assert!(!map.nodes.values().any(|node| node.title == "Not a heading"));
+    }
+
+    #[test]
+    fn markdown_skips_empty_titles_and_handles_empty_documents() {
+        let markdown = "#\n#   \n##   \n- \n* \nplain\n";
+        let map = import_str(markdown, ImportFormat::Markdown).unwrap();
+        assert_eq!(map.name, "Imported mind map");
+        assert_eq!(map.root().title, "Central idea");
+        assert_eq!(map.node_count(), 1);
+
+        let empty = import_str("", ImportFormat::Markdown).unwrap();
+        assert_eq!(empty.name, "Imported mind map");
+        assert_eq!(empty.node_count(), 1);
+    }
+
+    #[test]
+    fn markdown_rejects_excessive_bullet_nesting() {
+        let mut markdown = String::new();
+        for level in 0..=(MAX_DEPTH + 2) {
+            markdown.push_str(&" ".repeat(level * 2));
+            markdown.push_str("- node\n");
+        }
+        let err = import_str(&markdown, ImportFormat::Markdown)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("too deeply nested"), "{err}");
+    }
+
+    #[test]
+    fn freemind_empty_richcontent_variants() {
+        let xml = r#"<map><node TEXT="Root">
+  <richcontent TYPE="NOTE"><html><body></body></html></richcontent>
+  <node TEXT="Child"><richcontent TYPE="NOTE"><html><body><p>A</p><p></p><p>B</p></body></html></richcontent></node>
+</node></map>"#;
+        let map = import_str(xml, ImportFormat::Freemind).unwrap();
+        assert!(map.root().description.is_none());
+        let child = map
+            .nodes
+            .values()
+            .find(|node| node.title == "Child")
+            .unwrap();
+        assert_eq!(child.description.as_deref(), Some("A\n\nB"));
+    }
 }

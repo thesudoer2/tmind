@@ -18,6 +18,13 @@ use ratatui::Frame;
 pub fn render(app: &mut App, frame: &mut Frame) -> Option<(u16, u16)> {
     let area = frame.area();
     app.last_area = area;
+    // Some terminal multiplexers and redirected pseudo-terminals report a
+    // zero-sized window. Writing any cell would panic inside Ratatui, so wait
+    // for the next resize event instead.
+    if area.width == 0 || area.height == 0 {
+        app.ui_hits.clear();
+        return None;
+    }
     // The canvas size affects layout caching, so make it current before the
     // application recomputes the spatial layout.
     if app.screen == Screen::Editor {

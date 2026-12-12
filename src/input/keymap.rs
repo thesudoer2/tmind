@@ -1066,4 +1066,267 @@ mod tests {
             Lookup::Complete(Action::Home)
         );
     }
+
+    #[test]
+    fn parses_every_special_key_and_reports_errors() {
+        let specials = [
+            ("esc", KeyCode::Esc),
+            ("Escape", KeyCode::Esc),
+            ("enter", KeyCode::Enter),
+            ("return", KeyCode::Enter),
+            ("tab", KeyCode::Tab),
+            ("backtab", KeyCode::BackTab),
+            ("backspace", KeyCode::Backspace),
+            ("bs", KeyCode::Backspace),
+            ("delete", KeyCode::Delete),
+            ("del", KeyCode::Delete),
+            ("insert", KeyCode::Insert),
+            ("ins", KeyCode::Insert),
+            ("space", KeyCode::Char(' ')),
+            ("up", KeyCode::Up),
+            ("down", KeyCode::Down),
+            ("left", KeyCode::Left),
+            ("right", KeyCode::Right),
+            ("home", KeyCode::Home),
+            ("end", KeyCode::End),
+            ("pageup", KeyCode::PageUp),
+            ("pgup", KeyCode::PageUp),
+            ("pagedown", KeyCode::PageDown),
+            ("pgdn", KeyCode::PageDown),
+            ("plus", KeyCode::Char('+')),
+            ("minus", KeyCode::Char('-')),
+            ("slash", KeyCode::Char('/')),
+            ("question", KeyCode::Char('?')),
+            ("comma", KeyCode::Char(',')),
+            ("f24", KeyCode::F(24)),
+            ("F1", KeyCode::F(1)),
+        ];
+        for (spec, expected) in specials {
+            assert_eq!(KeyCombo::parse(spec).unwrap().code, expected, "{spec}");
+        }
+        assert!(KeyCombo::parse("f25").is_err());
+        assert!(KeyCombo::parse("").is_err());
+        assert!(KeyCombo::parse("Ctrl").is_err());
+        assert!(KeyCombo::parse("Nope+Key").is_err());
+        assert!(KeyCombo::parse("Ctrl+").is_err());
+        assert!(parse_sequence("   ").is_err());
+        let meta = KeyCombo::parse("Meta+K").unwrap();
+        assert_eq!(meta.code, KeyCode::Char('k'));
+        let alt = KeyCombo::parse("Alt+Shift+Left").unwrap();
+        assert!(alt.modifiers.contains(KeyModifiers::ALT));
+        assert!(alt.modifiers.contains(KeyModifiers::SHIFT));
+        assert_eq!(KeyCombo::parse("Ctrl+").unwrap_err(), "unknown key ''");
+        assert_eq!(KeyCombo::parse(" f2 ").unwrap().code, KeyCode::F(2));
+    }
+
+    #[test]
+    fn labels_cover_special_keys_and_display() {
+        let labels = [
+            ("Enter", "Enter"),
+            ("Tab", "Tab"),
+            ("BackTab", "Shift+Tab"),
+            ("Backspace", "Backspace"),
+            ("Delete", "Delete"),
+            ("Insert", "Insert"),
+            ("Esc", "Esc"),
+            ("Up", "↑"),
+            ("Down", "↓"),
+            ("Left", "←"),
+            ("Right", "→"),
+            ("Home", "Home"),
+            ("End", "End"),
+            ("PageUp", "PgUp"),
+            ("PageDown", "PgDn"),
+            ("Space", "Space"),
+            ("F5", "F5"),
+        ];
+        for (spec, expected) in labels {
+            assert_eq!(KeyCombo::parse(spec).unwrap().label(), expected, "{spec}");
+        }
+        assert_eq!(KeyCombo::parse("Shift+N").unwrap().label(), "Shift+N");
+        assert_eq!(KeyCombo::parse("Ctrl+S").unwrap().label(), "Ctrl+s");
+        assert_eq!(KeyCombo::parse("Alt+Up").unwrap().label(), "Alt+↑");
+        assert_eq!(format!("{}", KeyCombo::parse("Ctrl+S").unwrap()), "Ctrl+s");
+        let binding = Binding {
+            action: Action::Save,
+            sequence: vec![
+                KeyCombo::parse("Ctrl+S").unwrap(),
+                KeyCombo::parse("F2").unwrap(),
+            ],
+            label: "save".into(),
+        };
+        assert_eq!(binding.display(), "Ctrl+s F2");
+        let map = Keymap {
+            bindings: vec![binding],
+        };
+        assert_eq!(map.label_for(Action::Save), "Ctrl+s F2");
+        assert_eq!(map.label_for(Action::Help), "");
+        assert!(map.binding_for(Action::Save).is_some());
+        assert!(map.binding_for(Action::Help).is_none());
+        assert_eq!(map.lookup(&[]), Lookup::None);
+        assert_eq!(map.lookup(&[KeyCombo::parse("F9").unwrap()]), Lookup::None);
+        let empty = Keymap::default();
+        assert_eq!(empty.lookup(&[KeyCombo::parse("x").unwrap()]), Lookup::None);
+    }
+
+    #[test]
+    fn action_names_descriptions_and_default_specs_are_populated() {
+        let actions = [
+            Action::Help,
+            Action::Save,
+            Action::QuitApp,
+            Action::ContextMenu,
+            Action::Escape,
+            Action::Up,
+            Action::Down,
+            Action::Left,
+            Action::Right,
+            Action::Open,
+            Action::NewMap,
+            Action::RenameMap,
+            Action::EditMapDescription,
+            Action::Delete,
+            Action::Duplicate,
+            Action::Search,
+            Action::SearchNext,
+            Action::SearchPrevious,
+            Action::Sort,
+            Action::Import,
+            Action::Export,
+            Action::AddChild,
+            Action::AddSibling,
+            Action::EditTitle,
+            Action::EditDescription,
+            Action::ToggleDescriptionPanel,
+            Action::Copy,
+            Action::Cut,
+            Action::Paste,
+            Action::MoveNode,
+            Action::ReorderUp,
+            Action::ReorderDown,
+            Action::Color,
+            Action::BranchColor,
+            Action::ToggleFold,
+            Action::FoldSubtree,
+            Action::UnfoldSubtree,
+            Action::FoldAll,
+            Action::UnfoldAll,
+            Action::ExpandDepthPrompt,
+            Action::Pan(Direction::Up),
+            Action::Pan(Direction::Down),
+            Action::Pan(Direction::Left),
+            Action::Pan(Direction::Right),
+            Action::DetailIn,
+            Action::DetailOut,
+            Action::Root,
+            Action::Center,
+            Action::Undo,
+            Action::Redo,
+            Action::Theme,
+            Action::Settings,
+            Action::Layout,
+            Action::Fit,
+            Action::Home,
+        ];
+        for action in actions {
+            assert!(!action.name().is_empty());
+            assert!(!action.description().is_empty());
+        }
+        assert!(default_specs(Action::NewMap).contains(&"n"));
+        assert!(default_specs(Action::Home).contains(&"q"));
+        assert!(default_specs(Action::QuitApp).contains(&"Ctrl+Q"));
+        assert!(known_actions().contains(&"save"));
+        assert!(known_actions().contains(&"new_map"));
+    }
+
+    #[test]
+    fn event_conversion_ignores_non_key_and_modified_events() {
+        assert!(KeyCombo::from_event(KeyEvent::new_with_kind(
+            KeyCode::Char('a'),
+            KeyModifiers::NONE,
+            KeyEventKind::Release
+        ))
+        .is_none());
+        for code in [
+            KeyCode::Modifier(crossterm::event::ModifierKeyCode::LeftShift),
+            KeyCode::Null,
+            KeyCode::CapsLock,
+            KeyCode::ScrollLock,
+            KeyCode::NumLock,
+        ] {
+            assert!(
+                KeyCombo::from_event(KeyEvent::new(code, KeyModifiers::NONE)).is_none(),
+                "{code:?}"
+            );
+        }
+        let symbol =
+            KeyCombo::from_event(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::SHIFT)).unwrap();
+        assert!(!symbol.modifiers.contains(KeyModifiers::SHIFT));
+        let function = KeyCombo::from_event(KeyEvent::new(
+            KeyCode::F(3),
+            KeyModifiers::SHIFT | KeyModifiers::META,
+        ))
+        .unwrap();
+        assert_eq!(function.modifiers, KeyModifiers::SHIFT);
+    }
+
+    #[test]
+    fn config_build_reports_unknown_empty_invalid_and_prefix_shortcuts() {
+        let mut config = Config::default();
+        config
+            .keys
+            .insert("not_an_action".into(), KeyBindingSpec::One("Ctrl+X".into()));
+        config
+            .keys
+            .insert("unknown_two".into(), KeyBindingSpec::Many(Vec::new()));
+        config
+            .keys
+            .insert("save".into(), KeyBindingSpec::One("NotAKey".into()));
+        config
+            .keys
+            .insert("redo".into(), KeyBindingSpec::Many(vec!["z".into()]));
+        config
+            .keys
+            .insert("add_child".into(), KeyBindingSpec::One("z c".into()));
+        let keymaps = Keymaps::build(&config);
+        assert!(keymaps
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("unknown shortcut action 'not_an_action'")));
+        assert!(keymaps
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("unknown shortcut action 'unknown_two'")));
+        assert!(keymaps
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("invalid shortcut 'NotAKey'")));
+        assert!(keymaps
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("is a prefix of")));
+        assert!(validate_config_keys(&config).is_err());
+        assert!(validate_config_keys(&Config::default()).is_ok());
+        let fallback = hint(&keymaps, KeyContext::Home, Action::Redo, "n/a");
+        assert!(!fallback.is_empty());
+        let present = hint(&keymaps, KeyContext::Home, Action::QuitApp, "n/a");
+        assert!(present.contains('q'));
+        let empty_spec: Vec<String> = KeyBindingSpec::Many(Vec::new()).into();
+        assert!(empty_spec.is_empty());
+        let one_spec: Vec<String> = KeyBindingSpec::One("a".into()).into();
+        assert_eq!(one_spec, vec!["a".to_string()]);
+    }
+
+    #[test]
+    fn shortcut_with_no_default_binding_can_be_empty() {
+        let mut config = Config::default();
+        config
+            .keys
+            .insert("center".into(), KeyBindingSpec::Many(Vec::new()));
+        let keymaps = Keymaps::build(&config);
+        assert_eq!(
+            keymaps.editor.lookup(&[KeyCombo::parse("f").unwrap()]),
+            Lookup::None
+        );
+    }
 }

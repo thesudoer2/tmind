@@ -1028,4 +1028,190 @@ mod tests {
         assert_eq!(map.get(a).unwrap().title, "A");
         assert!(history.is_empty());
     }
+
+    #[test]
+    fn invalid_commands_are_rejected() {
+        let (mut map, a, a1) = setup();
+        let root = map.root_id;
+        // CreateNode validation.
+        let mut child_node = Node::new("Has children");
+        child_node.children.push(Uuid::new_v4());
+        let bad_create = EditCommand::CreateNode {
+            parent: root,
+            index: 0,
+            node: child_node,
+        };
+        assert!(bad_create.apply(&mut map).is_err());
+        let missing_parent = EditCommand::CreateNode {
+            parent: Uuid::new_v4(),
+            index: 0,
+            node: Node::new("No parent"),
+        };
+        assert!(missing_parent.apply(&mut map).is_err());
+
+        // Root deletion is always invalid.
+        assert!(delete_node(&map, root).is_err());
+        let snapshot = map.subtree_snapshot(a1).unwrap();
+        let bad_root_delete = EditCommand::DeleteSubtree {
+            parent: root,
+            index: 0,
+            root,
+            nodes: snapshot.nodes.clone(),
+        };
+        assert!(bad_root_delete.apply(&mut map).is_err());
+        let bad_snapshot = EditCommand::DeleteSubtree {
+            parent: root,
+            index: 0,
+            root: a1,
+            nodes: Vec::new(),
+        };
+        assert!(bad_snapshot.apply(&mut map).is_err());
+        let wrong_parent = EditCommand::DeleteSubtree {
+            parent: root,
+            index: 0,
+            root: a1,
+            nodes: snapshot.nodes.clone(),
+        };
+        assert!(wrong_parent.apply(&mut map).is_err());
+
+        // Invalid subtree insert snapshots.
+        let mut snapshot = map.subtree_snapshot(a1).unwrap();
+        snapshot.nodes.clear();
+        assert!(paste_subtree(&map, &snapshot, root, None).is_err());
+        let mut snapshot = map.subtree_snapshot(a1).unwrap();
+        snapshot.root = Uuid::new_v4();
+        assert!(paste_subtree(&map, &snapshot, root, None).is_err());
+        let mut snapshot = map.subtree_snapshot(a1).unwrap();
+        snapshot.nodes[0].children.push(Uuid::new_v4());
+        assert!(paste_subtree(&map, &snapshot, root, None).is_ok());
+
+        // Move validation: root, stale parent, stale index, missing target.
+        assert!(move_node(&map, root, a, 0).is_err());
+        let stale = EditCommand::Move {
+            id: a1,
+            old_parent: Uuid::new_v4(),
+            old_index: 0,
+            new_parent: root,
+            new_index: 0,
+        };
+        assert!(stale.apply(&mut map).is_err());
+        let stale_index = EditCommand::Move {
+            id: a1,
+            old_parent: a,
+            old_index: 9,
+            new_parent: root,
+            new_index: 0,
+        };
+        assert!(stale_index.apply(&mut map).is_err());
+        let missing_target = EditCommand::Move {
+            id: a1,
+            old_parent: a,
+            old_index: 0,
+            new_parent: Uuid::new_v4(),
+            new_index: 0,
+        };
+        assert!(missing_target.apply(&mut map).is_err());
+
+        // Same-position moves and sibling edges.
+        assert!(move_node(&map, a1, a, 0).is_err());
+        assert!(reorder_sibling(&map, root, 1).unwrap().is_none());
+        assert!(reorder_sibling(&map, a, -1).unwrap().is_none());
+        assert!(reorder_sibling(&map, a, 1).unwrap().is_none());
+        assert!(duplicate_node(&map, root).is_err());
+        assert!(create_sibling(&map, root, "Root sibling").is_err());
+
+        let mut empty = SubtreeSnapshot {
+            root: a1,
+            nodes: Vec::new(),
+        };
+        empty.nodes.clear();
+        assert!(paste_subtree(&map, &empty, root, None).is_err());
+    }
+
+    #[test]
+    fn command_labels_and_style_helpers() {
+        let (mut map, a, a1) = setup();
+        let root = map.root_id;
+        let create = create_child(&map, root, "Colored", None).unwrap();
+        assert_eq!(create.label(), "create node");
+        assert!(create.created_node_id().is_some());
+        // Root children receive an automatic branch color.
+        if let EditCommand::CreateNode { node, .. } = &create {
+            assert!(node.style.foreground.is_some());
+        }
+        let _ = a;
+
+        assert_eq!(
+            create_sibling(&map, a1, "  ",).unwrap().label(),
+            "create node"
+        );
+        let rename = edit_title(&map, a1, "Renamed").unwrap().unwrap();
+        assert_eq!(rename.label(), "edit title");
+        rename.apply(&mut map).unwrap();
+        assert!(edit_title(&map, a1, "Renamed").unwrap().is_none());
+        let notes = edit_description(&map, a1, Some("notes".into()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(notes.label(), "edit description");
+        let colored = NodeStyle {
+            foreground: Some(NodeColor::Named(NamedColor::Magenta)),
+            ..NodeStyle::default()
+        };
+        let style = set_node_style(&map, a1, colored.clone()).unwrap().unwrap();
+        assert_eq!(style.label(), "change color");
+        style.apply(&mut map).unwrap();
+        assert!(set_node_style(&map, a1, colored).unwrap().is_none());
+        let fold = toggle_fold(&map, a).unwrap().unwrap();
+        assert_eq!(fold.label(), "fold");
+        let move_cmd = move_node(&map, a1, root, 0).unwrap();
+        assert_eq!(move_cmd.label(), "move node");
+        let delete = delete_node(&map, a1).unwrap();
+        assert_eq!(delete.label(), "delete node");
+        let snapshot = map.subtree_snapshot(a1).unwrap();
+        let paste = paste_subtree(&map, &snapshot, root, None).unwrap();
+        assert_eq!(paste.label(), "paste subtree");
+        assert!(paste.created_node_id().is_none());
+
+        // Every colour slot can be set and cycles in both directions.
+        for slot in [
+            ColorSlot::Foreground,
+            ColorSlot::Background,
+            ColorSlot::Border,
+            ColorSlot::Connection,
+        ] {
+            assert_eq!(slot.next().previous(), slot);
+            map.nodes.get_mut(&a1).unwrap().style = NodeStyle::default();
+            let commands = set_color(
+                &map,
+                a1,
+                slot,
+                Some(NodeColor::Named(NamedColor::Magenta)),
+                false,
+            )
+            .unwrap();
+            assert!(!commands.is_empty());
+        }
+        let branch = set_color(
+            &map,
+            a,
+            ColorSlot::Foreground,
+            Some(NodeColor::Named(NamedColor::Cyan)),
+            true,
+        )
+        .unwrap();
+        assert!(branch.len() >= 2);
+
+        // Reveal ancestors produces fold commands when needed.
+        map.set_collapsed(a, true);
+        let reveal = reveal_ancestors(&map, a1);
+        assert!(reveal
+            .iter()
+            .any(|command| matches!(command, EditCommand::SetCollapsed { after: false, .. })));
+        assert!(duplicate_into(&map, a1, root).is_ok());
+        let mut history = History::new(10);
+        let duplicate = duplicate_into(&map, a1, root).unwrap();
+        crate::commands::history::execute(&mut map, &mut history, "duplicate", vec![duplicate])
+            .unwrap();
+        assert!(map.node_count() >= 4);
+    }
 }

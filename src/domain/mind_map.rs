@@ -936,4 +936,180 @@ mod tests {
         assert_eq!(LayoutKind::TopToBottom.next(), LayoutKind::Balanced);
         assert_eq!(LayoutKind::from_name("rtl"), Some(LayoutKind::RightToLeft));
     }
+
+    #[test]
+    fn layout_labels_parsing_and_tree_accessors() {
+        assert_eq!(LayoutKind::Balanced.short_label(), "balanced");
+        assert_eq!(LayoutKind::LeftToRight.short_label(), "right");
+        assert_eq!(LayoutKind::RightToLeft.short_label(), "left");
+        assert_eq!(LayoutKind::TopToBottom.short_label(), "down");
+        assert_eq!(LayoutKind::from_name("both"), Some(LayoutKind::Balanced));
+        assert_eq!(
+            LayoutKind::from_name("left_to_right"),
+            Some(LayoutKind::LeftToRight)
+        );
+        assert_eq!(LayoutKind::from_name("ttb"), Some(LayoutKind::TopToBottom));
+        assert_eq!(LayoutKind::from_name("sideways"), None);
+
+        let (mut map, beta, a1) = sample();
+        let root = map.root_id;
+        assert!(map.is_root(root));
+        assert!(!map.is_root(beta));
+        assert_eq!(map.root_mut().unwrap().id, root);
+        assert_eq!(map.node_mut(beta).unwrap().id, beta);
+        assert_eq!(map.siblings(a1).unwrap().len(), 1);
+        assert_eq!(map.siblings(root).unwrap(), &[root]);
+        assert_eq!(map.sibling_index(a1), Some(0));
+        assert_eq!(map.sibling_index(root), None);
+        assert_eq!(map.top_level_ancestor(a1), map.parent(a1).unwrap());
+        assert_eq!(map.top_level_ancestor(root), root);
+
+        let alpha = map.parent(a1).unwrap();
+        assert_eq!(map.visible_children(alpha).unwrap().len(), 1);
+        map.set_collapsed(alpha, true);
+        assert!(map.visible_children(alpha).unwrap().is_empty());
+        assert_eq!(map.hidden_count(alpha), 1);
+        assert_eq!(map.hidden_count(beta), 0);
+        assert!(map.reveal(a1));
+        assert!(!map.reveal(a1));
+        assert!(!map.reveal(Uuid::new_v4()));
+        assert!(map.search("  ").is_empty());
+
+        let mut map2 = MindMap::new_with_root("Named", "Root title");
+        assert_eq!(map2.root().title, "Root title");
+        map2.set_title(map2.root_id, "Renamed root");
+        map2.set_description(map2.root_id, Some("   ".into()));
+        assert!(map2.root().description.is_none());
+        map2.set_description(map2.root_id, Some("Notes".into()));
+        assert_eq!(map2.root().description.as_deref(), Some("Notes"));
+        let style = NodeStyle {
+            foreground: Some(NodeColor::Named(NamedColor::Green)),
+            ..NodeStyle::default()
+        };
+        map2.set_style(map2.root_id, style.clone());
+        assert_eq!(map2.root().style, style);
+        map2.set_collapsed(map2.root_id, true);
+        assert!(map2.root().collapsed);
+    }
+
+    #[test]
+    fn direct_insertion_and_subtree_styles() {
+        let (mut map, beta, a1) = sample();
+        let root = map.root_id;
+        let node = Node::new("Inserted");
+        let id = node.id;
+        assert_eq!(map.insert_node_direct(root, 999, node.clone()).unwrap(), id);
+        assert_eq!(map.children(root).unwrap().last(), Some(&id));
+        assert!(map.insert_node_direct(root, 0, node.clone()).is_err());
+        assert!(map
+            .insert_node_direct(Uuid::new_v4(), 0, Node::new("No parent"))
+            .is_err());
+
+        let changes = map
+            .set_subtree_style(beta, |style| {
+                style.connection = Some(NodeColor::Named(NamedColor::Yellow));
+            })
+            .unwrap();
+        assert_eq!(changes.len(), 1);
+        let again = map
+            .set_subtree_style(beta, |style| {
+                style.connection = Some(NodeColor::Named(NamedColor::Yellow));
+            })
+            .unwrap();
+        assert!(again.is_empty());
+        assert!(map.set_subtree_style(Uuid::new_v4(), |_| {}).is_err());
+
+        // Styling a branch touches descriptions and styles along the subtree.
+        let alpha = map.parent(a1).unwrap();
+        let changes = map
+            .set_subtree_style(alpha, |style| {
+                style.foreground = Some(NodeColor::Named(NamedColor::Red));
+            })
+            .unwrap();
+        assert_eq!(changes.len(), 2);
+    }
+
+    #[test]
+    fn validation_rejects_each_corruption_shape() {
+        let mut empty = MindMap::new("Broken");
+        empty.name.clear();
+        assert!(empty.validate().is_err());
+
+        let mut missing_root = MindMap::new("Broken");
+        missing_root.root_id = Uuid::new_v4();
+        assert!(missing_root.validate().is_err());
+
+        let mut parented_root = MindMap::new("Broken");
+        let child = Node::new("Child");
+        parented_root.root_id = child.id;
+        parented_root.nodes.clear();
+        parented_root.nodes.insert(child.id, child);
+        parented_root
+            .nodes
+            .get_mut(&parented_root.root_id)
+            .unwrap()
+            .parent_id = Some(Uuid::new_v4());
+        assert!(parented_root.validate().is_err());
+
+        let mut mismatched_root = MindMap::new("Broken");
+        mismatched_root.root().id.to_string();
+        let root_id = mismatched_root.root_id;
+        mismatched_root.nodes.get_mut(&root_id).unwrap().title = "Root".into();
+        let mut mismatch = mismatched_root.root().clone();
+        mismatch.id = Uuid::new_v4();
+        mismatched_root.nodes.insert(root_id, mismatch);
+        assert!(mismatched_root.validate().is_err());
+
+        let mut wrong_key = MindMap::new("Broken");
+        wrong_key
+            .nodes
+            .insert(Uuid::new_v4(), Node::new("Wrong key"));
+        assert!(wrong_key.validate().is_err());
+
+        let mut self_child = MindMap::new("Broken");
+        let root_id = self_child.root_id;
+        self_child
+            .nodes
+            .get_mut(&root_id)
+            .unwrap()
+            .children
+            .push(root_id);
+        assert!(self_child.validate().is_err());
+
+        let mut duplicate_child = MindMap::new("Broken");
+        let child = duplicate_child
+            .add_child_direct(duplicate_child.root_id, "Child")
+            .unwrap();
+        let root_id = duplicate_child.root_id;
+        duplicate_child
+            .nodes
+            .get_mut(&root_id)
+            .unwrap()
+            .children
+            .push(child);
+        assert!(duplicate_child.validate().is_err());
+
+        let mut missing_child = MindMap::new("Broken");
+        let root_id = missing_child.root_id;
+        missing_child
+            .nodes
+            .get_mut(&root_id)
+            .unwrap()
+            .children
+            .push(Uuid::new_v4());
+        assert!(missing_child.validate().is_err());
+
+        let (mut bad_parent, beta, _a1) = sample();
+        bad_parent.nodes.get_mut(&beta).unwrap().parent_id = Some(Uuid::new_v4());
+        assert!(bad_parent.validate().is_err());
+
+        let mut detached = MindMap::new("Broken");
+        let orphan = detached
+            .add_child_direct(detached.root_id, "Orphan")
+            .unwrap();
+        let root_id = detached.root_id;
+        detached.nodes.get_mut(&root_id).unwrap().children.clear();
+        let _ = orphan;
+        assert!(detached.validate().is_err());
+    }
 }

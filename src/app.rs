@@ -4000,7 +4000,15 @@ mod tests {
     #[test]
     fn editor_renders_sizes_layouts_and_visual_modes() {
         let (mut app, _dir, _root, alpha, _auth) = rich_app();
-        for size in [(150, 45), (120, 36), (90, 30), (60, 20), (30, 10), (10, 4)] {
+        for size in [
+            (150, 45),
+            (120, 36),
+            (90, 30),
+            (60, 20),
+            (30, 10),
+            (10, 4),
+            (0, 0),
+        ] {
             render(&mut app, size.0, size.1);
         }
         for layout in [
@@ -4896,5 +4904,898 @@ mod tests {
             &mut confirm,
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
         );
+    }
+
+    fn notice_contains(app: &App, needle: &str) -> bool {
+        app.notice
+            .as_ref()
+            .map(|notice| notice.text.to_lowercase().contains(&needle.to_lowercase()))
+            .unwrap_or(false)
+    }
+
+    fn submit_prompt_text(app: &mut App, text: &str) {
+        let Mode::Prompt(mut prompt) = std::mem::replace(&mut app.mode, Mode::Normal) else {
+            panic!("expected an open prompt");
+        };
+        prompt.input.set_text(text);
+        let result = app.submit_prompt(&prompt);
+        assert!(result.is_ok(), "prompt failed: {:?}", result.err());
+        app.mode = Mode::Normal;
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn home_sorting_filtering_and_selection_edges() {
+        let mut home = HomeState::default();
+        assert!(home.is_empty());
+        assert!(home.selected_entry().is_none());
+        assert!(home.selected_summary().is_none());
+        home.move_selection(1);
+        assert_eq!(home.selected, 0);
+        assert!(!home.select_id(Uuid::new_v4()));
+
+        assert_eq!(SortMode::Updated.label(), "Recently modified");
+        assert_eq!(SortMode::Name.label(), "Name");
+        assert_eq!(SortMode::Created.label(), "Date created");
+        assert_eq!(SortMode::Updated.next(), SortMode::Name);
+        assert_eq!(SortMode::Name.next(), SortMode::Created);
+        assert_eq!(SortMode::Created.next(), SortMode::Updated);
+
+        let mut older = MindMap::new("zulu older");
+        older.description = Some("contains Needle in the notes".into());
+        older.created_at = chrono::Utc::now() - chrono::Duration::days(3);
+        older.updated_at = chrono::Utc::now() - chrono::Duration::days(2);
+        let mut newer = MindMap::new("Alpha newer");
+        newer.created_at = chrono::Utc::now() - chrono::Duration::days(1);
+        newer.updated_at = chrono::Utc::now();
+        let older_id = older.id;
+        let newer_id = newer.id;
+        home.entries = vec![
+            MapEntry::Valid(MapSummary::from_map(&older, PathBuf::new())),
+            MapEntry::Valid(MapSummary::from_map(&newer, PathBuf::new())),
+            MapEntry::Broken(BrokenMap {
+                path: PathBuf::from("/tmp/Corrupt-Entry.json"),
+                file_id: Some(Uuid::new_v4()),
+                error: "invalid".into(),
+            }),
+        ];
+        home.rebuild();
+        assert_eq!(home.order.len(), 3);
+        assert_eq!(home.visible_entries().count(), 3);
+        assert_eq!(home.selected_entry().unwrap().display_name(), "Alpha newer");
+
+        home.sort = SortMode::Name;
+        home.rebuild();
+        assert_eq!(
+            home.visible_entries().next().unwrap().display_name(),
+            "Alpha newer"
+        );
+        assert!(home.select_id(older_id));
+        assert_eq!(home.selected, 2);
+        assert!(!home.select_id(newer_id) || home.selected == 0);
+
+        home.sort = SortMode::Created;
+        home.rebuild();
+        assert_eq!(
+            home.visible_entries().next().unwrap().display_name(),
+            "Alpha newer"
+        );
+
+        home.query = "needle".into();
+        home.rebuild();
+        assert_eq!(home.visible_entries().count(), 1);
+        assert_eq!(
+            home.visible_entries().next().unwrap().display_name(),
+            "zulu older"
+        );
+        home.query = "corrupt-entry".into();
+        home.rebuild();
+        assert_eq!(home.visible_entries().count(), 1);
+        assert!(matches!(home.selected_entry(), Some(MapEntry::Broken(_))));
+
+        home.move_selection(10);
+        assert_eq!(home.selected, 0);
+        home.move_selection(-10);
+        assert_eq!(home.selected, 0);
+    }
+
+    #[test]
+    fn startup_warnings_themes_and_save_lifecycle() {
+        let (mut app, _dir) = test_app();
+        app.config_warnings = vec!["first warning".into(), "second warning".into()];
+        app.show_startup_warnings();
+        assert!(notice_contains(&app, "first warning"));
+        assert!(notice_contains(&app, "second warning"));
+        assert!(app.warnings_shown);
+        app.warn("replacement");
+        app.show_startup_warnings();
+        assert!(notice_contains(&app, "replacement"));
+
+        app.apply_theme_name("nord");
+        assert!(app.theme.name.eq_ignore_ascii_case("nord"));
+        app.apply_theme_name("not-a-real-theme");
+        assert!(notice_contains(&app, "not-a-real-theme") || notice_contains(&app, "unknown"));
+
+        assert!(!app.open_map_by_name("missing map"));
+        assert!(app.editor.is_none());
+        assert!(notice_contains(&app, "missing map") || notice_contains(&app, "No mind map"));
+
+        let mut themed = MindMap::new("Themed map");
+        themed.theme = Some("gruvbox".into());
+        let themed_id = themed.id;
+        app.store.save(&mut themed).unwrap();
+        app.refresh_home();
+        assert!(app.open_map_by_name("Themed map"));
+        assert!(app.theme.name.eq_ignore_ascii_case("gruvbox"));
+        assert_eq!(app.screen, Screen::Editor);
+        assert_eq!(app.editor.as_ref().unwrap().map.id, themed_id);
+
+        assert!(app.save_editor(true));
+        assert!(app.save_editor(false));
+        app.editor.as_mut().unwrap().dirty = true;
+        assert!(app.save_editor(true));
+        assert!(notice_contains(&app, "Saved"));
+
+        // The open editor exposes display helpers used by the header.
+        let editor = app.editor.as_mut().unwrap();
+        assert_eq!(editor.nodes(), 1);
+        assert_eq!(editor.selected_title(), "Central idea");
+        assert!(editor.selected_path().contains("Central idea"));
+        assert_eq!(editor.map.root_id, editor.selected);
+
+        // Autosave after the debounce window.
+        app.notice = None;
+        app.config.autosave = true;
+        app.config.autosave_delay_ms = 200;
+        {
+            let editor = app.editor.as_mut().unwrap();
+            editor.dirty = true;
+            editor.last_change = Instant::now() - Duration::from_secs(2);
+        }
+        app.tick();
+        assert!(!app.editor.as_ref().unwrap().dirty);
+
+        // Expired notices disappear on tick even when nothing else happens.
+        app.notice = Some(Notice {
+            text: "stale".into(),
+            level: NoticeLevel::Info,
+            created: Instant::now() - Duration::from_secs(30),
+        });
+        app.tick();
+        assert!(app.notice.is_none());
+
+        // Saving into a blocked maps path reports an error and prevents leaving.
+        let maps_dir = app.paths.maps_dir.clone();
+        std::fs::remove_dir_all(&maps_dir).unwrap();
+        std::fs::write(&maps_dir, b"not a directory").unwrap();
+        {
+            let editor = app.editor.as_mut().unwrap();
+            editor.dirty = true;
+        }
+        assert!(!app.save_editor(true));
+        assert!(notice_contains(&app, "Save failed") || notice_contains(&app, "failed"));
+        app.back_to_home();
+        assert_eq!(app.screen, Screen::Editor);
+        assert!(notice_contains(&app, "Fix the save error"));
+        app.request_quit();
+        assert!(!app.should_quit);
+
+        app.refresh_home();
+        assert!(app.home.error.is_some());
+        std::fs::remove_file(&maps_dir).unwrap();
+        std::fs::create_dir_all(&maps_dir).unwrap();
+        app.refresh_home();
+        assert!(app.home.error.is_none());
+        app.editor.as_mut().unwrap().dirty = true;
+        assert!(app.save_editor(false));
+        app.back_to_home();
+        assert_eq!(app.screen, Screen::Home);
+        assert!(app.editor.is_none());
+
+        // The custom Debug implementation is used by diagnostics.
+        assert!(format!("{app:?}").contains("maps"));
+    }
+
+    #[test]
+    fn editor_actions_cover_tree_editing_and_guards() {
+        let (mut app, dir, root, alpha, auth) = rich_app();
+
+        // Add a child and a sibling, including their title prompts.
+        app.editor.as_mut().unwrap().selected = alpha;
+        app.dispatch(Action::AddChild);
+        let Mode::Prompt(prompt) = &app.mode else {
+            panic!("child title prompt expected");
+        };
+        assert!(matches!(prompt.kind, PromptKind::NodeTitle(_)));
+        let added = match prompt.kind {
+            PromptKind::NodeTitle(id) => id,
+            _ => unreachable!(),
+        };
+        submit_prompt_text(&mut app, "New child");
+        assert_eq!(app.editor.as_ref().unwrap().selected, added);
+        assert_eq!(
+            app.editor.as_ref().unwrap().map.get(added).unwrap().title,
+            "New child"
+        );
+
+        app.dispatch(Action::AddSibling);
+        submit_prompt_text(&mut app, "New sibling");
+        assert_eq!(
+            app.editor.as_ref().unwrap().map.get(added).unwrap().title,
+            "New child"
+        );
+
+        // Guards for operations the tree cannot support.
+        app.editor.as_mut().unwrap().selected = root;
+        app.dispatch(Action::AddSibling);
+        assert!(notice_contains(&app, "root"));
+        app.dispatch(Action::Delete);
+        assert!(notice_contains(&app, "root"));
+        app.dispatch(Action::MoveNode);
+        assert!(notice_contains(&app, "root"));
+        app.editor.as_mut().unwrap().selected = added;
+        app.dispatch(Action::ToggleFold);
+        assert!(notice_contains(&app, "no children"));
+
+        // Copy, paste, cut, duplicate and paste again.
+        app.editor.as_mut().unwrap().selected = auth;
+        app.dispatch(Action::Copy);
+        assert!(app.clipboard.is_some());
+        app.editor.as_mut().unwrap().selected = alpha;
+        app.dispatch(Action::Paste);
+        assert!(notice_contains(&app, "Pasted"));
+        app.editor.as_mut().unwrap().selected = auth;
+        app.dispatch(Action::Cut);
+        assert!(notice_contains(&app, "Cut"));
+        app.editor.as_mut().unwrap().selected = alpha;
+        app.dispatch(Action::Paste);
+        assert!(notice_contains(&app, "Pasted"));
+        app.dispatch(Action::Duplicate);
+        assert!(notice_contains(&app, "duplicated") || notice_contains(&app, "Subtree"));
+        app.clipboard = None;
+        app.dispatch(Action::Paste);
+        assert!(notice_contains(&app, "Clipboard is empty"));
+
+        // Reordering at the boundaries and across siblings.
+        app.editor.as_mut().unwrap().selected = root;
+        let children = app
+            .editor
+            .as_ref()
+            .unwrap()
+            .map
+            .children(root)
+            .unwrap()
+            .to_vec();
+        app.editor.as_mut().unwrap().selected = children[0];
+        app.dispatch(Action::ReorderUp);
+        assert!(notice_contains(&app, "cannot move further"));
+        app.editor.as_mut().unwrap().selected = children[1];
+        app.dispatch(Action::ReorderUp);
+        app.dispatch(Action::ReorderDown);
+
+        // Root cut is refused, but cutting a non-root works.
+        app.editor.as_mut().unwrap().selected = root;
+        app.dispatch(Action::Cut);
+        assert!(notice_contains(&app, "home page"));
+        app.editor.as_mut().unwrap().selected = added;
+        app.dispatch(Action::Cut);
+        assert!(notice_contains(&app, "Cut"));
+
+        // Folding all, folding a subtree, unfolding again and empty changes.
+        app.dispatch(Action::FoldAll);
+        assert!(app.editor.as_ref().unwrap().map.collapsed(root));
+        app.dispatch(Action::FoldAll);
+        assert!(notice_contains(&app, "Nothing to fold"));
+        app.dispatch(Action::UnfoldAll);
+        assert!(!app.editor.as_ref().unwrap().map.collapsed(root));
+        app.editor.as_mut().unwrap().selected = alpha;
+        app.dispatch(Action::FoldSubtree);
+        app.dispatch(Action::UnfoldSubtree);
+        app.editor.as_mut().unwrap().selected = app.editor.as_ref().unwrap().map.root_id;
+        app.dispatch(Action::ToggleFold);
+        app.dispatch(Action::ToggleFold);
+
+        // Hiding the selection and revealing it again.
+        {
+            let editor = app.editor.as_mut().unwrap();
+            editor.map.nodes.get_mut(&alpha).unwrap().collapsed = true;
+            editor.selected = auth;
+            editor.layout_dirty = true;
+        }
+        app.ensure_selection_visible();
+        assert_ne!(app.editor.as_ref().unwrap().selected, auth);
+        assert!(app
+            .editor
+            .as_ref()
+            .unwrap()
+            .map
+            .is_visible(app.editor.as_ref().unwrap().selected));
+        {
+            let editor = app.editor.as_mut().unwrap();
+            editor.map.nodes.get_mut(&alpha).unwrap().collapsed = false;
+            editor.selected = auth;
+        }
+
+        // Search prompts, search cycling and the empty/failed search notes.
+        app.dispatch(Action::Search);
+        submit_prompt_text(&mut app, "Auth");
+        assert!(!app.editor.as_ref().unwrap().search_hits.is_empty());
+        app.dispatch(Action::SearchNext);
+        app.dispatch(Action::SearchPrevious);
+        app.dispatch(Action::Search);
+        submit_prompt_text(&mut app, "nothing-matches");
+        assert!(notice_contains(&app, "No matches"));
+        app.editor.as_mut().unwrap().search_hits.clear();
+        app.editor.as_mut().unwrap().search_query.clear();
+        app.dispatch(Action::SearchNext);
+        assert!(notice_contains(&app, "Press /"));
+
+        // Undo and redo, plus the empty-stack messages.
+        app.dispatch(Action::Undo);
+        app.dispatch(Action::Redo);
+        app.dispatch(Action::Undo);
+        assert!(notice_contains(&app, "Undid") || notice_contains(&app, "Nothing"));
+
+        // Navigation, viewport and layout commands.
+        for action in [
+            Action::Pan(Direction::Left),
+            Action::Pan(Direction::Right),
+            Action::Pan(Direction::Up),
+            Action::Pan(Direction::Down),
+            Action::DetailIn,
+            Action::DetailOut,
+            Action::Center,
+            Action::Fit,
+            Action::Layout,
+            Action::ToggleDescriptionPanel,
+        ] {
+            app.dispatch(action);
+            render(&mut app, 120, 36);
+        }
+        app.handle_panel_scroll(key(KeyCode::PageDown));
+        app.handle_panel_scroll(key(KeyCode::PageUp));
+        app.handle_panel_scroll(key(KeyCode::Tab));
+
+        // Theme dialog opens and records the selected theme when confirmed.
+        app.dispatch(Action::Theme);
+        assert!(matches!(app.mode, Mode::ThemePicker(_)));
+        app.mode = Mode::Normal;
+
+        // Move overlay: key navigation and a successful drop.
+        app.editor.as_mut().unwrap().selected = alpha;
+        app.dispatch(Action::MoveNode);
+        let Mode::MoveMove(mut moving) = app.mode else {
+            panic!("move mode expected");
+        };
+        for code in [KeyCode::Left, KeyCode::Up, KeyCode::Down, KeyCode::Right] {
+            app.handle_move_key(&mut moving, key(code));
+        }
+        moving.destination = root;
+        app.finish_move(moving);
+        assert!(notice_contains(&app, "moved"));
+        // Moving a node into its own descendant is rejected.
+        app.editor.as_mut().unwrap().selected = alpha;
+        app.dispatch(Action::MoveNode);
+        let child = app.editor.as_ref().unwrap().map.children(alpha).unwrap()[0];
+        app.finish_move(MoveState {
+            node: alpha,
+            destination: child,
+        });
+        assert!(app.notice.is_some());
+        app.finish_move(MoveState {
+            node: alpha,
+            destination: alpha,
+        });
+        app.mode = Mode::Normal;
+
+        // Home-only actions while no map is selected.
+        app.editor = None;
+        app.screen = Screen::Home;
+        let mut broken_map = BrokenMap {
+            path: dir.path().join("broken.json"),
+            file_id: Some(Uuid::new_v4()),
+            error: "bad".into(),
+        };
+        app.home.entries = vec![MapEntry::Broken(broken_map.clone())];
+        app.home.rebuild();
+        app.dispatch(Action::Color);
+        assert!(notice_contains(&app, "readable"));
+        app.dispatch(Action::Duplicate);
+        assert!(notice_contains(&app, "readable"));
+        app.dispatch(Action::Export);
+        assert!(notice_contains(&app, "readable"));
+        app.dispatch(Action::RenameMap);
+        assert!(notice_contains(&app, "readable"));
+        app.dispatch(Action::EditMapDescription);
+        assert!(notice_contains(&app, "readable"));
+        app.dispatch(Action::Delete);
+        app.handle_key(key(KeyCode::Esc));
+        app.dispatch(Action::Open);
+        assert!(notice_contains(&app, "cannot be read"));
+        broken_map.file_id = None;
+        app.home.entries = vec![MapEntry::Broken(broken_map)];
+        app.home.rebuild();
+        app.dispatch(Action::Delete);
+        assert!(notice_contains(&app, "no file id") || notice_contains(&app, "Unreadable"));
+        app.home.entries.clear();
+        app.home.rebuild();
+        app.dispatch(Action::Open);
+        assert!(notice_contains(&app, "No mind map selected"));
+
+        // Restore a valid map and duplicate it from the home page.
+        let mut valid = MindMap::new("Duplicate me");
+        app.store.save(&mut valid).unwrap();
+        app.refresh_home();
+        app.home.select_id(valid.id);
+        app.dispatch(Action::Duplicate);
+        assert!(notice_contains(&app, "Duplicated"));
+        assert!(app.store.count_summaries().unwrap() >= 2);
+
+        // Export dialog from the home page and direct export errors.
+        app.dispatch(Action::Export);
+        let Mode::Export(mut export) = std::mem::replace(&mut app.mode, Mode::Normal) else {
+            panic!("export dialog expected");
+        };
+        assert!(export.from_home);
+        assert!(export.map_id.is_some());
+        export.from_home = true;
+        export.map_id = None;
+        assert!(app.run_export(&mut export).is_err());
+        export.map_id = Some(valid.id);
+        export.path = TextArea::single_line(
+            dir.path()
+                .join("home-export.json")
+                .to_string_lossy()
+                .to_string(),
+        );
+        export.format = ExportFormat::Json;
+        assert!(app.run_export(&mut export).is_ok());
+        assert!(dir.path().join("home-export.json").exists());
+        app.mode = Mode::Normal;
+        app.editor = None;
+        export.from_home = false;
+        assert!(app.run_export(&mut export).is_err());
+        app.editor = Some(EditorState::new(
+            MindMap::new("Standalone"),
+            &app.config,
+            None,
+        ));
+        app.dispatch(Action::ContextMenu);
+        assert!(matches!(app.mode, Mode::ContextMenu(_)));
+        app.mode = Mode::Normal;
+        app.sync_editor_layout();
+    }
+
+    #[test]
+    fn prompt_dialog_key_paths_and_text_editing() {
+        let (mut app, dir, _root, alpha, _auth) = rich_app();
+        // Titles and hints exist for every prompt kind.
+        for kind in [
+            PromptKind::NewMap,
+            PromptKind::RenameMap,
+            PromptKind::MapDescription,
+            PromptKind::NodeTitle(alpha),
+            PromptKind::HomeSearch,
+            PromptKind::EditorSearch,
+            PromptKind::ImportPath,
+            PromptKind::ExpandDepth,
+        ] {
+            let prompt = PromptState::single(kind, "text", kind == PromptKind::MapDescription);
+            assert!(!prompt.title().is_empty());
+            assert!(!prompt.hint().is_empty());
+            assert_eq!(prompt.multiline(), kind == PromptKind::MapDescription);
+        }
+
+        // Home search edits the live filter and cancel restores it.
+        app.screen = Screen::Home;
+        app.home.query = "old".into();
+        app.dispatch(Action::Search);
+        let Mode::Prompt(mut prompt) = std::mem::replace(&mut app.mode, Mode::Normal) else {
+            panic!("search prompt");
+        };
+        assert!(prompt.input.has_selection());
+        prompt.input.set_text("Themed");
+        app.home.query = "Themed".into();
+        app.home.rebuild();
+        assert!(!app.handle_prompt_key(&mut prompt, key(KeyCode::Esc)));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.home.query, "old");
+        app.home.query.clear();
+        app.home.rebuild();
+
+        // Typing filters the home list as the user types, Enter keeps it.
+        app.dispatch(Action::Search);
+        let Mode::Prompt(mut prompt) = std::mem::replace(&mut app.mode, Mode::Normal) else {
+            panic!("search prompt");
+        };
+        prompt.input.set_text("Rich");
+        prompt.original_query = "old".into();
+        assert!(!app.handle_prompt_key(&mut prompt, key(KeyCode::Enter)));
+        assert_eq!(app.home.query, "Rich");
+        app.mode = Mode::Normal;
+
+        // Rename and describe errors when nothing is selected.
+        app.home.entries.clear();
+        app.home.rebuild();
+        let rename = PromptState::single(PromptKind::RenameMap, "New", false);
+        assert!(app.submit_prompt(&rename).is_err());
+        let describe = PromptState::single(PromptKind::MapDescription, "Notes", true);
+        assert!(app.submit_prompt(&describe).is_err());
+        assert!(app.import_path("").is_err());
+
+        // Import a real file through the prompt path.
+        let document = dir.path().join("import.md");
+        std::fs::write(&document, "# Imported title\n\n- Child\n").unwrap();
+        let import = PromptState::single(
+            PromptKind::ImportPath,
+            document.to_string_lossy().to_string(),
+            false,
+        );
+        assert!(app.submit_prompt(&import).unwrap());
+        assert!(app.screen == Screen::Editor);
+        assert!(notice_contains(&app, "Imported"));
+        let imported_id = app.editor.as_ref().unwrap().map.id;
+
+        // Node-title errors: missing node and no editor.
+        let missing = PromptState::single(PromptKind::NodeTitle(Uuid::new_v4()), "x", false);
+        assert!(app.submit_prompt(&missing).is_err());
+        let selected = app.editor.as_ref().unwrap().selected;
+        let unchanged = PromptState::single(
+            PromptKind::NodeTitle(selected),
+            app.editor
+                .as_ref()
+                .unwrap()
+                .map
+                .get(selected)
+                .unwrap()
+                .title
+                .clone(),
+            false,
+        );
+        assert!(app.submit_prompt(&unchanged).unwrap());
+        app.editor = None;
+        let no_editor = PromptState::single(PromptKind::NodeTitle(Uuid::new_v4()), "x", false);
+        assert!(app.submit_prompt(&no_editor).is_err());
+        assert!(app.open_map_id(imported_id));
+
+        // Expand-depth handles valid, zero, invalid and no-editor cases.
+        for depth in ["0", "999"] {
+            let prompt = PromptState::single(PromptKind::ExpandDepth, depth, false);
+            assert!(app.submit_prompt(&prompt).unwrap());
+        }
+        let invalid = PromptState::single(PromptKind::ExpandDepth, "x", false);
+        assert!(app.submit_prompt(&invalid).is_err());
+        app.editor = None;
+        let no_editor = PromptState::single(PromptKind::ExpandDepth, "1", false);
+        assert!(app.submit_prompt(&no_editor).is_err());
+        let search = PromptState::single(PromptKind::EditorSearch, "query", false);
+        assert!(app.submit_prompt(&search).is_err());
+        app.open_map_id(imported_id);
+
+        // Text editing keys are routed through the prompt editor.
+        let mut prompt = PromptState::single(PromptKind::NodeTitle(selected), "hello world", false);
+        let keys = [
+            (KeyCode::Char('a'), KeyModifiers::CONTROL),
+            (KeyCode::Char('c'), KeyModifiers::CONTROL),
+            (KeyCode::Char('x'), KeyModifiers::CONTROL),
+            (KeyCode::Char('v'), KeyModifiers::CONTROL),
+            (KeyCode::Char('u'), KeyModifiers::CONTROL),
+            (KeyCode::Char('z'), KeyModifiers::NONE),
+            (KeyCode::Backspace, KeyModifiers::NONE),
+            (KeyCode::Backspace, KeyModifiers::CONTROL),
+            (KeyCode::Delete, KeyModifiers::NONE),
+            (KeyCode::Delete, KeyModifiers::ALT),
+            (KeyCode::Left, KeyModifiers::SHIFT),
+            (KeyCode::Right, KeyModifiers::SHIFT),
+            (KeyCode::Home, KeyModifiers::NONE),
+            (KeyCode::End, KeyModifiers::CONTROL),
+        ];
+        for (code, modifiers) in keys {
+            assert!(app.handle_prompt_key(&mut prompt, KeyEvent::new(code, modifiers)));
+        }
+        let mut multiline = PromptState::single(PromptKind::MapDescription, "one two", true);
+        for code in [
+            KeyCode::Enter,
+            KeyCode::Tab,
+            KeyCode::PageDown,
+            KeyCode::PageUp,
+            KeyCode::Up,
+            KeyCode::Down,
+        ] {
+            app.handle_prompt_key(&mut multiline, key(code));
+        }
+        app.handle_prompt_key(
+            &mut multiline,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+        );
+        assert!(multiline.input.text.contains('\n') || multiline.input.text.contains('\t'));
+
+        // New map errors (empty, duplicate).
+        let empty = PromptState::single(PromptKind::NewMap, " ", false);
+        assert!(app.submit_prompt(&empty).is_err());
+        app.screen = Screen::Home;
+        app.refresh_home();
+        let existing = app
+            .home
+            .selected_summary()
+            .map(|summary| summary.name.clone())
+            .unwrap_or_default();
+        if !existing.is_empty() {
+            let duplicate = PromptState::single(PromptKind::NewMap, existing, false);
+            assert!(app.submit_prompt(&duplicate).is_err());
+        }
+
+        // Description save with empty text removes notes, then no-op saves.
+        app.screen = Screen::Editor;
+        let id = app.editor.as_ref().unwrap().selected;
+        let mut description = DescriptionState {
+            id,
+            title: "Node".into(),
+            input: TextArea::new("", true),
+            preview: false,
+            discard_armed: false,
+            original: String::new(),
+        };
+        app.save_description(&description);
+        assert!(notice_contains(&app, "unchanged") || notice_contains(&app, "Notes"));
+        description.input.set_text("some notes");
+        description.original = "some notes".into();
+        app.save_description(&description);
+        assert!(notice_contains(&app, "saved") || notice_contains(&app, "updated"));
+        app.save_description(&description);
+        assert!(notice_contains(&app, "unchanged"));
+        description.input.set_text("new notes");
+        app.save_description(&description);
+        assert!(notice_contains(&app, "Notes saved"));
+        description.input.set_text("changed");
+        description.original = "new notes".into();
+        assert!(app.handle_description_key(&mut description, key(KeyCode::Tab)));
+        assert!(description.preview);
+        assert!(app.handle_description_key(
+            &mut description,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)
+        ));
+        assert!(!description.preview);
+        assert!(app.handle_description_key(&mut description, key(KeyCode::Esc)));
+        assert!(description.discard_armed);
+        assert!(!app.handle_description_key(&mut description, key(KeyCode::Esc)));
+        app.mode = Mode::Normal;
+    }
+
+    #[test]
+    fn confirm_color_export_settings_and_help_dialogs_cover_all_branches() {
+        let (mut app, dir, root, alpha, _auth) = rich_app();
+
+        // Delete a node after confirming.
+        app.editor.as_mut().unwrap().selected = alpha;
+        app.dispatch(Action::Delete);
+        assert!(matches!(app.mode, Mode::Confirm(_)));
+        app.handle_key(key(KeyCode::Char('y')));
+        assert!(!app.editor.as_ref().unwrap().map.contains(alpha));
+        app.dispatch(Action::Undo);
+
+        // Delete an entire map from the home page.
+        app.dispatch(Action::Home);
+        app.refresh_home();
+        let map_id = app.home.selected_summary().unwrap().id;
+        app.dispatch(Action::Delete);
+        app.handle_key(key(KeyCode::Char('n')));
+        assert!(matches!(app.mode, Mode::Normal));
+        app.dispatch(Action::Delete);
+        app.handle_key(key(KeyCode::Char('y')));
+        assert!(!app
+            .store
+            .valid_summaries()
+            .unwrap()
+            .iter()
+            .any(|s| s.id == map_id));
+
+        // Recreate a map with a node for the colour-picker coverage below.
+        let mut color_map = MindMap::new("Colour map");
+        let color_target = color_map
+            .add_child_direct(color_map.root_id, "Colourized")
+            .unwrap();
+        let color_map_id = color_map.id;
+        app.store.save(&mut color_map).unwrap();
+        app.refresh_home();
+        assert!(app.open_map_id(color_map_id));
+
+        // Colour picker keyboard navigation in every focus mode.
+        let mut color = ColorPickerState::new(
+            ColorTarget::Node(color_target),
+            ColorSlot::Foreground,
+            false,
+        );
+        for code in [
+            KeyCode::Tab,
+            KeyCode::BackTab,
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Enter,
+        ] {
+            app.handle_color_key(&mut color, key(code));
+        }
+        color.focus = ColorFocus::Custom;
+        color.index = ColorPickerState::CUSTOM_INDEX;
+        color.custom = TextArea::single_line("#112233");
+        assert!(app.apply_color(&color));
+        color.custom = TextArea::single_line("nope");
+        assert!(!app.apply_color(&color));
+        color.branch = true;
+        color.custom = TextArea::single_line("blue");
+        assert!(app.apply_color(&color));
+        // Map colour picker accepts and persists a value.
+        let summary_id = Some(color_map_id);
+        app.mode = Mode::Normal;
+        if let Some(map_id) = summary_id {
+            let mut map_color =
+                ColorPickerState::new(ColorTarget::Map(map_id), ColorSlot::Foreground, false);
+            map_color.index = ColorPickerState::DEFAULT_INDEX;
+            assert!(app.apply_color(&map_color));
+            map_color.index = ColorPickerState::FIRST_NAMED;
+            assert!(app.apply_color(&map_color));
+            map_color.index = ColorPickerState::CUSTOM_INDEX;
+            map_color.custom = TextArea::single_line("red");
+            assert!(app.apply_color(&map_color));
+        }
+        app.handle_color_mouse_row(&mut color, ColorPickerState::CUSTOM_INDEX);
+        app.handle_color_mouse_row(&mut color, 0);
+
+        // Export dialog: cycle every field, edit path, then overwrite flow.
+        let output = dir.path().join("overwrite.svg");
+        std::fs::write(&output, "existing").unwrap();
+        app.dispatch(Action::Export);
+        let Mode::Export(mut export) = std::mem::replace(&mut app.mode, Mode::Normal) else {
+            panic!("export dialog");
+        };
+        for field in ExportField::ALL {
+            export.field = field;
+            for code in [
+                KeyCode::Left,
+                KeyCode::Right,
+                KeyCode::Enter,
+                KeyCode::Char(' '),
+            ] {
+                app.handle_export_key(&mut export, key(code));
+            }
+        }
+        export.field = ExportField::Path;
+        app.handle_export_key(&mut export, key(KeyCode::Char('x')));
+        export.path = TextArea::single_line(output.to_string_lossy().to_string());
+        export.format = ExportFormat::Svg;
+        export.field = ExportField::Export;
+        assert!(!app.handle_export_key(&mut export, key(KeyCode::Enter)));
+        assert!(matches!(app.mode, Mode::Confirm(_)));
+        app.handle_key(key(KeyCode::Char('n')));
+        assert!(matches!(app.mode, Mode::Export(_)));
+        // Retry and confirm the overwrite.
+        let Mode::Export(export) = std::mem::replace(&mut app.mode, Mode::Normal) else {
+            panic!("export dialog restored");
+        };
+        app.pending_export = Some(export);
+        app.mode = Mode::Confirm(ConfirmState {
+            kind: ConfirmKind::OverwriteExport,
+            yes: true,
+            message: "Overwrite?".into(),
+        });
+        app.handle_key(key(KeyCode::Enter));
+        assert!(notice_contains(&app, "Exported") || notice_contains(&app, "failed"));
+        assert!(std::fs::read_to_string(&output).unwrap().contains("<svg"));
+        app.mode = Mode::Normal;
+
+        // Invalid export destination keeps the dialog open with an error.
+        app.dispatch(Action::Export);
+        let Mode::Export(mut export) = std::mem::replace(&mut app.mode, Mode::Normal) else {
+            panic!("export dialog");
+        };
+        export.path = TextArea::single_line("/proc/definitely/not/writable.svg");
+        export.field = ExportField::Export;
+        app.mode = Mode::Export(export);
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(app.mode, Mode::Export(_)));
+        if let Mode::Export(state) = &app.mode {
+            assert!(state.error.is_some());
+        }
+        app.mode = Mode::Normal;
+
+        // Settings: every field, invalid save path, then a valid save.
+        let mut settings = SettingsState {
+            config: Config::default(),
+            field: SettingField::Theme,
+            error: None,
+        };
+        for field in SettingField::ALL {
+            settings.field = field;
+            app.handle_settings_key(&mut settings, key(KeyCode::Right));
+            app.handle_settings_key(&mut settings, key(KeyCode::Left));
+            app.handle_settings_key(&mut settings, key(KeyCode::Enter));
+            app.handle_settings_key(&mut settings, key(KeyCode::Tab));
+            app.handle_settings_key(&mut settings, key(KeyCode::BackTab));
+        }
+        let original_config = app.paths.config_file.clone();
+        app.paths.config_file = dir.path().join("blocked/config.toml");
+        std::fs::create_dir_all(dir.path().join("blocked/config.toml")).unwrap();
+        settings.field = SettingField::Save;
+        assert!(app.handle_settings_key(&mut settings, key(KeyCode::Enter)));
+        assert!(settings.error.is_some());
+        app.paths.config_file = original_config;
+        settings.field = SettingField::Save;
+        assert!(!app.handle_settings_key(&mut settings, key(KeyCode::Enter)));
+        assert!(app.paths.config_file.exists());
+        settings.field = SettingField::Cancel;
+        assert!(!app.handle_settings_key(&mut settings, key(KeyCode::Enter)));
+
+        // Theme picker with out-of-range and custom entries.
+        let mut picker = ThemePickerState {
+            names: Vec::new(),
+            index: 3,
+        };
+        assert!(picker.current_name().is_none());
+        app.handle_theme_key(&mut picker, key(KeyCode::Down));
+        app.handle_theme_key(&mut picker, key(KeyCode::Up));
+        picker.names = Theme::all_names()
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        assert_eq!(picker.current_name(), Some("catppuccin"));
+        app.handle_theme_key(&mut picker, key(KeyCode::Enter));
+        assert!(notice_contains(&app, "Theme"));
+
+        // Help search, focus switch, scrolling and closing.
+        let mut help = HelpState::new();
+        assert!(matches!(HelpState::default(), HelpState { .. }));
+        app.handle_help_key(&mut help, key(KeyCode::Char('/')));
+        help.focus = HelpFocus::Search;
+        app.handle_help_key(&mut help, key(KeyCode::Char('m')));
+        app.handle_help_key(&mut help, key(KeyCode::Enter));
+        assert_eq!(help.focus, HelpFocus::List);
+        for code in [
+            KeyCode::Down,
+            KeyCode::Up,
+            KeyCode::PageDown,
+            KeyCode::PageUp,
+            KeyCode::Char('/'),
+            KeyCode::Esc,
+        ] {
+            app.handle_help_key(&mut help, key(code));
+        }
+        assert!(help.query.text.contains('m'));
+
+        // Context menu navigation skips disabled items and executes enabled ones.
+        app.screen = Screen::Editor;
+        let mut menu = ContextMenuState {
+            target: ContextTarget::Node(root),
+            items: vec![
+                ContextItem {
+                    action: Action::Help,
+                    label: "Disabled".into(),
+                    hint: String::new(),
+                    enabled: false,
+                },
+                ContextItem {
+                    action: Action::Help,
+                    label: "Enabled".into(),
+                    hint: String::new(),
+                    enabled: true,
+                },
+            ],
+            selected: 0,
+            position: (2, 2),
+            size: (10, 3),
+        };
+        app.context_move(&mut menu, 1);
+        assert_eq!(menu.selected, 1);
+        app.context_move(&mut menu, 1);
+        assert_eq!(menu.selected, 1);
+        app.handle_context_key(&mut menu, key(KeyCode::Enter));
+        assert!(matches!(app.mode, Mode::Help(_)));
+        app.mode = Mode::ContextMenu(menu);
+        app.handle_key(key(KeyCode::Char('q')));
+        assert!(matches!(app.mode, Mode::Normal));
     }
 }

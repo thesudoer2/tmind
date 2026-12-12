@@ -653,4 +653,173 @@ mod tests {
         area.insert_char('\n');
         assert_eq!(area.text, "a");
     }
+
+    #[test]
+    fn word_movement_and_deletion_skip_whitespace() {
+        let mut area = TextArea::single_line("alpha   beta gamma");
+        area.move_home(false, true);
+        area.move_right(false, true);
+        assert_eq!(area.cursor, 8);
+        area.move_right(false, true);
+        assert_eq!(area.cursor, 13);
+        area.move_left(false, true);
+        assert_eq!(area.cursor, 8);
+        area.move_left(false, true);
+        assert_eq!(area.cursor, 0);
+        area.move_end(false, true);
+        area.move_left(false, true);
+        assert_eq!(area.cursor, 13);
+        area.move_left(false, true);
+        assert_eq!(area.cursor, 8);
+
+        area.set_text("alpha   beta gamma");
+        area.move_home(false, true);
+        area.delete_word_right();
+        assert_eq!(area.text, "beta gamma");
+        area.delete_word_right();
+        assert_eq!(area.text, "gamma");
+        area.move_end(false, true);
+        area.delete_word_left();
+        assert_eq!(area.text, "");
+        area.delete_word_left();
+        area.delete_word_right();
+        assert_eq!(area.text, "");
+
+        // Deletion with an active selection removes the selection instead.
+        let mut selected = TextArea::single_line("hello world");
+        selected.select_all();
+        selected.delete_word_left();
+        assert_eq!(selected.text, "");
+        selected.set_text("hello world again");
+        selected.move_home(false, true);
+        for _ in 0..5 {
+            selected.move_right(true, false);
+        }
+        assert_eq!(selected.cut().as_deref(), Some("hello"));
+        assert_eq!(selected.text, " world again");
+        selected.select_all();
+        selected.delete_word_right();
+        assert_eq!(selected.text, "");
+        selected.set_text("abc");
+        selected.move_end(false, true);
+        selected.move_left(true, true);
+        selected.backspace();
+        assert_eq!(selected.text, "");
+        selected.set_text("abc");
+        selected.move_home(false, true);
+        selected.move_right(true, false);
+        selected.delete();
+        assert_eq!(selected.text, "bc");
+    }
+
+    #[test]
+    fn visual_line_navigation_home_end_and_pages() {
+        let mut area = TextArea::new("one two three\nfour five", true);
+        area.ensure_cursor_visible(8, 2);
+        area.move_end(false, true);
+        area.move_home(false, false);
+        // Home/end without the document flag operate on the visual line.
+        let (row, _) = area.cursor_position(8);
+        let lines = area.visual_lines(8);
+        assert_eq!(area.cursor, lines[row].start);
+        area.move_end(false, false);
+        let (row, _) = area.cursor_position(8);
+        let lines = area.visual_lines(8);
+        assert_eq!(area.cursor, lines[row].end);
+        area.move_vertical(-1, false, 8);
+        area.move_vertical(1, false, 8);
+        area.page_vertical(-1, false, 8, 2);
+        area.page_vertical(1, false, 8, 2);
+        // Moves beyond either boundary stay put.
+        area.move_home(false, true);
+        area.move_vertical(-5, false, 8);
+        assert_eq!(area.cursor, 0);
+        area.move_end(false, true);
+        area.move_vertical(5, false, 8);
+        assert_eq!(area.cursor, area.text.len());
+        area.move_home(true, false);
+        assert!(area.has_selection());
+        area.clear_selection();
+        assert!(!area.has_selection());
+        assert_eq!(area.copy(), None);
+        assert_eq!(area.cut(), None);
+    }
+
+    #[test]
+    fn page_movement_and_lines_with_empty_text() {
+        let area = TextArea::new("", true);
+        assert!(area.visual_lines(10).len() == 1);
+        assert!(area.is_empty());
+        let mut blank = TextArea::default();
+        assert!(!blank.multiline);
+        assert!(blank.is_empty());
+        blank.insert_str("x");
+        blank.set_text("");
+        assert!(blank.is_empty());
+
+        let mut area = TextArea::new("a\nb\nc\nd\ne\nf", true);
+        area.move_home(false, true);
+        area.page_vertical(1, false, 10, 2);
+        assert_eq!(area.cursor, 4);
+        area.page_vertical(-1, false, 10, 2);
+        assert_eq!(area.cursor, 0);
+    }
+
+    #[test]
+    fn selection_replacement_and_sanitizing_inserts() {
+        let mut area = TextArea::new("a\tb", false);
+        area.move_home(false, true);
+        area.move_right(true, false);
+        area.replace_selection("\t\u{1}\n");
+        assert_eq!(area.text, "  \tb");
+        area.move_end(false, true);
+        area.insert_str("\r\n");
+        assert_eq!(area.text, "  \tb  ");
+        area.insert_char('\n');
+        area.insert_char('\r');
+        assert_eq!(area.text, "  \tb  ");
+
+        let mut multi = TextArea::new("", true);
+        multi.insert_str("a\r\nb\rc");
+        assert_eq!(multi.text, "a\nb\nc");
+        multi.newline();
+        assert_eq!(multi.cursor, multi.text.len());
+        multi.move_home(false, true);
+        multi.newline();
+        assert!(multi.text.starts_with('\n'));
+        let mut single = TextArea::new("x", false);
+        single.newline();
+        assert_eq!(single.text, "x");
+    }
+
+    #[test]
+    fn cursor_visibility_scrolls_single_line_both_directions() {
+        let mut area = TextArea::single_line("0123456789");
+        area.scroll_col = 9;
+        area.move_home(false, true);
+        area.ensure_cursor_visible(3, 1);
+        assert_eq!(area.scroll_col, 0);
+        area.move_end(false, true);
+        area.ensure_cursor_visible(3, 1);
+        assert_eq!(area.scroll_col, 8);
+        let (visible, col) = area.single_line_window(3);
+        assert_eq!(visible, "89");
+        assert_eq!(col, 2);
+
+        let mut wrapped = TextArea::single_line("abcdef");
+        wrapped.set_text("abcdef");
+        wrapped.scroll_col = 0;
+        let (visible, _) = wrapped.single_line_window(10);
+        assert_eq!(visible, "abcdef");
+
+        let mut multi = TextArea::new("1\n2\n3\n4", true);
+        multi.ensure_cursor_visible(10, 2);
+        multi.move_home(false, true);
+        multi.move_vertical(3, false, 10);
+        multi.ensure_cursor_visible(10, 2);
+        assert_eq!(multi.scroll, 2);
+        multi.move_home(false, true);
+        multi.ensure_cursor_visible(10, 2);
+        assert_eq!(multi.scroll, 0);
+    }
 }
