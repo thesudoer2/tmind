@@ -1,0 +1,5 @@
+/target
+*.svg.tmp
+*.json.tmp
+*.toml.tmp
+.DS_Store

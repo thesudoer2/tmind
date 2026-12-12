@@ -1,0 +1,3880 @@
+//! Application state, command dispatch and shared keyboard/mouse routing.
+//!
+//! Every interaction (keyboard, mouse, context menu, CLI-triggered editor
+//! opening) funnels through this module. Rendering lives in [`crate::ui`] and
+//! only reads application state.
+
+use crate::commands::{
+    create_child, create_sibling, delete_node, duplicate_node, edit_description, edit_title,
+    expand_to_depth, history, move_node, paste_subtree, reorder_sibling, reveal_ancestors,
+    set_all_folded, set_collapsed_branch, set_color, toggle_fold, ColorSlot, EditCommand,
+};
+use crate::config::{Config, Paths};
+use crate::domain::{MindMap, NodeColor, SearchHit, SubtreeSnapshot};
+use crate::editing::TextArea;
+use crate::error::{AppError, Result};
+use crate::export::{
+    default_filename, export_to_file, with_format_extension, ConnectionStyle, ExportFormat,
+    ExportSettings, SvgScope,
+};
+use crate::import;
+use crate::input::keyboard::{resolve_sequence, SequenceResult};
+use crate::input::{
+    keymap::{Action, KeyCombo, KeyContext, Keymaps},
+    ClickTracker,
+};
+use crate::layout::{find_in_direction, Direction, NodeIndicator, Viewport};
+use crate::storage::{MapEntry, MapSummary, Store};
+use crate::themes::{ColorCapability, Theme, UiTheme};
+use crate::ui::canvas::{DetailLevel, TerminalSizer};
+use crate::ui::widgets::{Button, UiHit};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::Rect;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+const AUTOSAVE_MIN_INTERVAL: Duration = Duration::from_millis(200);
+const NOTICE_TTL: Duration = Duration::from_secs(6);
+const PAN_STEP: i32 = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Home,
+    Editor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeLevel {
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct Notice {
+    pub text: String,
+    pub level: NoticeLevel,
+    pub created: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortMode {
+    #[default]
+    Updated,
+    Name,
+    Created,
+}
+
+impl SortMode {
+    pub const ALL: [SortMode; 3] = [SortMode::Updated, SortMode::Name, SortMode::Created];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SortMode::Updated => "Recently modified",
+            SortMode::Name => "Name",
+            SortMode::Created => "Date created",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            SortMode::Updated => SortMode::Name,
+            SortMode::Name => SortMode::Created,
+            SortMode::Created => SortMode::Updated,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct HomeState {
+    pub entries: Vec<MapEntry>,
+    pub order: Vec<usize>,
+    pub selected: usize,
+    pub query: String,
+    pub sort: SortMode,
+    pub error: Option<String>,
+}
+
+impl HomeState {
+    pub fn rebuild(&mut self) {
+        let query = self.query.trim().to_lowercase();
+        self.order = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                if query.is_empty() {
+                    return true;
+                }
+                match entry {
+                    MapEntry::Valid(summary) => {
+                        summary.name.to_lowercase().contains(&query)
+                            || summary
+                                .description
+                                .as_deref()
+                                .map(|description| description.to_lowercase().contains(&query))
+                                .unwrap_or(false)
+                    }
+                    MapEntry::Broken(broken) => broken
+                        .path
+                        .to_string_lossy()
+                        .to_lowercase()
+                        .contains(&query),
+                }
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let entries = &self.entries;
+        match self.sort {
+            SortMode::Updated => self.order.sort_by(|a, b| {
+                updated_at(&entries[*b])
+                    .cmp(&updated_at(&entries[*a]))
+                    .then_with(|| name_of(&entries[*a]).cmp(&name_of(&entries[*b])))
+            }),
+            SortMode::Name => self.order.sort_by(|a, b| {
+                name_of(&entries[*a])
+                    .to_lowercase()
+                    .cmp(&name_of(&entries[*b]).to_lowercase())
+                    .then_with(|| name_of(&entries[*a]).cmp(&name_of(&entries[*b])))
+            }),
+            SortMode::Created => self.order.sort_by(|a, b| {
+                created_at(&entries[*b])
+                    .cmp(&created_at(&entries[*a]))
+                    .then_with(|| name_of(&entries[*a]).cmp(&name_of(&entries[*b])))
+            }),
+        }
+        if self.selected >= self.order.len() {
+            self.selected = self.order.len().saturating_sub(1);
+        }
+    }
+
+    pub fn visible_entries(&self) -> impl Iterator<Item = &MapEntry> {
+        self.order
+            .iter()
+            .filter_map(|index| self.entries.get(*index))
+    }
+
+    pub fn selected_entry(&self) -> Option<&MapEntry> {
+        self.order
+            .get(self.selected)
+            .and_then(|index| self.entries.get(*index))
+    }
+
+    pub fn selected_summary(&self) -> Option<&MapSummary> {
+        match self.selected_entry() {
+            Some(MapEntry::Valid(summary)) => Some(summary),
+            _ => None,
+        }
+    }
+
+    pub fn move_selection(&mut self, delta: isize) {
+        if self.order.is_empty() {
+            self.selected = 0;
+            return;
+        }
+        let next = self.selected as isize + delta;
+        self.selected = next.clamp(0, self.order.len() as isize - 1) as usize;
+    }
+
+    pub fn select_id(&mut self, id: Uuid) -> bool {
+        if let Some(position) = self.order.iter().position(|index| {
+            self.entries
+                .get(*index)
+                .and_then(MapEntry::id)
+                .map(|entry_id| entry_id == id)
+                .unwrap_or(false)
+        }) {
+            self.selected = position;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+}
+
+fn name_of(entry: &MapEntry) -> String {
+    entry.display_name()
+}
+
+fn updated_at(entry: &MapEntry) -> chrono::DateTime<chrono::Utc> {
+    match entry {
+        MapEntry::Valid(summary) => summary.updated_at,
+        MapEntry::Broken(_) => chrono::DateTime::<chrono::Utc>::MIN_UTC,
+    }
+}
+
+fn created_at(entry: &MapEntry) -> chrono::DateTime<chrono::Utc> {
+    match entry {
+        MapEntry::Valid(summary) => summary.created_at,
+        MapEntry::Broken(_) => chrono::DateTime::<chrono::Utc>::MIN_UTC,
+    }
+}
+
+#[derive(Debug)]
+pub struct EditorState {
+    pub map: MindMap,
+    pub selected: Uuid,
+    pub viewport: Viewport,
+    pub history: history::History,
+    pub layout: crate::layout::Layout,
+    pub layout_dirty: bool,
+    pub dirty: bool,
+    pub last_change: Instant,
+    pub last_save: Instant,
+    pub detail: DetailLevel,
+    pub description_panel: bool,
+    pub description_scroll: usize,
+    pub show_minimap: bool,
+    pub search_query: String,
+    pub search_hits: Vec<SearchHit>,
+    pub search_index: usize,
+    pub read_warning: Option<String>,
+    pub center_pending: bool,
+    pub canvas_area: Rect,
+    pub description_area: Rect,
+    pub minimap_area: Rect,
+}
+
+impl EditorState {
+    pub fn new(map: MindMap, config: &Config, warning: Option<String>) -> Self {
+        let selected = map.root_id;
+        Self {
+            map,
+            selected,
+            viewport: Viewport::default(),
+            history: history::History::new(config.history_limit.max(1)),
+            layout: crate::layout::Layout::default(),
+            layout_dirty: true,
+            dirty: false,
+            last_change: Instant::now(),
+            last_save: Instant::now(),
+            detail: DetailLevel::Normal,
+            description_panel: config.description_panel,
+            description_scroll: 0,
+            show_minimap: config.show_minimap,
+            search_query: String::new(),
+            search_hits: Vec::new(),
+            search_index: 0,
+            read_warning: warning,
+            center_pending: true,
+            canvas_area: Rect::default(),
+            description_area: Rect::default(),
+            minimap_area: Rect::default(),
+        }
+    }
+
+    pub fn refresh_layout(&mut self, config: &Config) {
+        let sizer = TerminalSizer::from_config(config, self.detail);
+        self.layout = crate::layout::compute_layout(&self.map, self.map.layout, &sizer);
+        self.layout_dirty = false;
+        if self.center_pending {
+            if let Some(root) = self.layout.get(self.map.root_id) {
+                self.viewport.center_on(&root.rect);
+            }
+            self.center_pending = false;
+        }
+        self.viewport.clamp_to_bounds(&self.layout.bounds, PAN_STEP);
+        if let Some(node) = self.layout.get(self.selected) {
+            self.viewport.ensure_visible(&node.rect, 2);
+        }
+    }
+
+    pub fn nodes(&self) -> usize {
+        self.map.nodes.len()
+    }
+
+    pub fn selected_title(&self) -> String {
+        self.map
+            .get(self.selected)
+            .map(|node| node.title.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn selected_path(&self) -> String {
+        self.map.path_titles(self.selected)
+    }
+
+    pub fn mark_changed(&mut self) {
+        self.dirty = true;
+        self.last_change = Instant::now();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptKind {
+    NewMap,
+    RenameMap,
+    MapDescription,
+    NodeTitle(Uuid),
+    HomeSearch,
+    EditorSearch,
+    ImportPath,
+    ExpandDepth,
+}
+
+#[derive(Debug)]
+pub struct PromptState {
+    pub kind: PromptKind,
+    pub input: TextArea,
+    pub error: Option<String>,
+    pub original_query: String,
+}
+
+impl PromptState {
+    pub fn single(kind: PromptKind, text: impl Into<String>, multiline: bool) -> Self {
+        Self {
+            kind,
+            input: TextArea::new(text, multiline),
+            error: None,
+            original_query: String::new(),
+        }
+    }
+
+    pub fn title(&self) -> &'static str {
+        match self.kind {
+            PromptKind::NewMap => "New mind map",
+            PromptKind::RenameMap => "Rename mind map",
+            PromptKind::MapDescription => "Map description",
+            PromptKind::NodeTitle(_) => "Edit node title",
+            PromptKind::HomeSearch => "Search mind maps",
+            PromptKind::EditorSearch => "Search nodes and notes",
+            PromptKind::ImportPath => "Import mind map",
+            PromptKind::ExpandDepth => "Expand branches to depth",
+        }
+    }
+
+    pub fn hint(&self) -> &'static str {
+        match self.kind {
+            PromptKind::NewMap => "A unique name for the new map. Enter creates and opens it.",
+            PromptKind::RenameMap => "Enter saves, Esc cancels.",
+            PromptKind::MapDescription => "Optional notes. Ctrl+S saves, Esc cancels.",
+            PromptKind::NodeTitle(_) => "Enter saves, Esc cancels.",
+            PromptKind::HomeSearch => "Type to filter. Enter keeps the search, Esc clears it.",
+            PromptKind::EditorSearch => {
+                "Searches titles and notes. Enter jumps to the first match; F3/Shift+F3 cycles."
+            }
+            PromptKind::ImportPath => "Path to a .json, .md or FreeMind .mm file.",
+            PromptKind::ExpandDepth => "0 folds root children, 1 exposes level 1, and so on.",
+        }
+    }
+
+    pub fn multiline(&self) -> bool {
+        self.input.multiline
+    }
+}
+
+#[derive(Debug)]
+pub struct DescriptionState {
+    pub id: Uuid,
+    pub title: String,
+    pub input: TextArea,
+    pub preview: bool,
+    pub discard_armed: bool,
+    pub original: String,
+}
+
+impl DescriptionState {
+    pub fn changed(&self) -> bool {
+        self.input.text != self.original
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorTarget {
+    Node(Uuid),
+    Map(Uuid),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorFocus {
+    Slot,
+    Palette,
+    Custom,
+}
+
+#[derive(Debug)]
+pub struct ColorPickerState {
+    pub target: ColorTarget,
+    pub slot: ColorSlot,
+    pub branch: bool,
+    pub focus: ColorFocus,
+    pub index: usize,
+    pub custom: TextArea,
+    pub error: Option<String>,
+}
+
+impl ColorPickerState {
+    pub const DEFAULT_INDEX: usize = 0;
+    pub const FIRST_NAMED: usize = 1;
+    pub const CUSTOM_INDEX: usize = 1 + crate::domain::NamedColor::ALL.len();
+
+    pub fn new(target: ColorTarget, slot: ColorSlot, branch: bool) -> Self {
+        Self {
+            target,
+            slot,
+            branch,
+            focus: ColorFocus::Palette,
+            index: Self::FIRST_NAMED,
+            custom: TextArea::single_line(""),
+            error: None,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct ConfirmState {
+    pub kind: ConfirmKind,
+    pub yes: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmKind {
+    DeleteMap(Uuid),
+    DeleteNode(Uuid),
+    OverwriteExport,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportField {
+    Format,
+    Path,
+    Scope,
+    ExpandAll,
+    Descriptions,
+    Title,
+    Dates,
+    FoldIndicators,
+    Background,
+    Theme,
+    Connections,
+    Export,
+    Cancel,
+}
+
+impl ExportField {
+    pub const ALL: [ExportField; 13] = [
+        ExportField::Format,
+        ExportField::Path,
+        ExportField::Scope,
+        ExportField::ExpandAll,
+        ExportField::Descriptions,
+        ExportField::Title,
+        ExportField::Dates,
+        ExportField::FoldIndicators,
+        ExportField::Background,
+        ExportField::Theme,
+        ExportField::Connections,
+        ExportField::Export,
+        ExportField::Cancel,
+    ];
+
+    pub fn next(self) -> Self {
+        let index = Self::ALL
+            .iter()
+            .position(|field| *field == self)
+            .unwrap_or(0);
+        Self::ALL[(index + 1) % Self::ALL.len()]
+    }
+
+    pub fn previous(self) -> Self {
+        let index = Self::ALL
+            .iter()
+            .position(|field| *field == self)
+            .unwrap_or(0);
+        Self::ALL[(index + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ExportState {
+    pub format: ExportFormat,
+    pub path: TextArea,
+    pub settings: ExportSettings,
+    pub field: ExportField,
+    pub map_id: Option<Uuid>,
+    pub map_name: String,
+    pub from_home: bool,
+    pub error: Option<String>,
+}
+
+impl ExportState {
+    pub fn new(format: ExportFormat, path: PathBuf, map_name: String) -> Self {
+        Self {
+            format,
+            path: TextArea::single_line(path.to_string_lossy().to_string()),
+            settings: ExportSettings::default(),
+            field: ExportField::Format,
+            map_id: None,
+            map_name,
+            from_home: false,
+            error: None,
+        }
+    }
+
+    pub fn title(&self) -> &'static str {
+        "Export mind map"
+    }
+}
+
+#[derive(Debug)]
+pub struct ThemePickerState {
+    pub names: Vec<String>,
+    pub index: usize,
+}
+
+impl ThemePickerState {
+    pub fn current_name(&self) -> Option<&str> {
+        self.names.get(self.index).map(String::as_str)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingField {
+    Theme,
+    Layout,
+    Mouse,
+    Autosave,
+    AutosaveDelay,
+    BackupRetention,
+    HistoryLimit,
+    HorizontalGap,
+    VerticalGap,
+    NodeWidth,
+    Minimap,
+    NotesPanel,
+    ColorMode,
+    Save,
+    Cancel,
+}
+
+impl SettingField {
+    pub const ALL: [SettingField; 15] = [
+        SettingField::Theme,
+        SettingField::Layout,
+        SettingField::Mouse,
+        SettingField::Autosave,
+        SettingField::AutosaveDelay,
+        SettingField::BackupRetention,
+        SettingField::HistoryLimit,
+        SettingField::HorizontalGap,
+        SettingField::VerticalGap,
+        SettingField::NodeWidth,
+        SettingField::Minimap,
+        SettingField::NotesPanel,
+        SettingField::ColorMode,
+        SettingField::Save,
+        SettingField::Cancel,
+    ];
+
+    pub fn next(self) -> Self {
+        let index = Self::ALL
+            .iter()
+            .position(|field| *field == self)
+            .unwrap_or(0);
+        Self::ALL[(index + 1) % Self::ALL.len()]
+    }
+
+    pub fn previous(self) -> Self {
+        let index = Self::ALL
+            .iter()
+            .position(|field| *field == self)
+            .unwrap_or(0);
+        Self::ALL[(index + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SettingField::Theme => "Theme",
+            SettingField::Layout => "Default layout",
+            SettingField::Mouse => "Mouse capture",
+            SettingField::Autosave => "Autosave",
+            SettingField::AutosaveDelay => "Autosave delay",
+            SettingField::BackupRetention => "Backup retention",
+            SettingField::HistoryLimit => "Undo history limit",
+            SettingField::HorizontalGap => "Horizontal gap",
+            SettingField::VerticalGap => "Vertical gap",
+            SettingField::NodeWidth => "Node maximum width",
+            SettingField::Minimap => "Show minimap",
+            SettingField::NotesPanel => "Show notes panel",
+            SettingField::ColorMode => "Color mode",
+            SettingField::Save => "Save settings",
+            SettingField::Cancel => "Cancel",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct SettingsState {
+    pub config: Config,
+    pub field: SettingField,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelpFocus {
+    Search,
+    List,
+}
+
+#[derive(Debug)]
+pub struct HelpState {
+    pub query: TextArea,
+    pub focus: HelpFocus,
+    pub selected: usize,
+    pub scroll: usize,
+}
+
+impl HelpState {
+    pub fn new() -> Self {
+        Self {
+            query: TextArea::single_line(""),
+            focus: HelpFocus::Search,
+            selected: 0,
+            scroll: 0,
+        }
+    }
+}
+
+impl Default for HelpState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextTarget {
+    Home,
+    Node(Uuid),
+    Canvas,
+}
+
+#[derive(Debug, Clone)]
+pub struct ContextItem {
+    pub action: Action,
+    pub label: String,
+    pub hint: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug)]
+pub struct ContextMenuState {
+    pub target: ContextTarget,
+    pub items: Vec<ContextItem>,
+    pub selected: usize,
+    pub position: (u16, u16),
+    pub size: (u16, u16),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MoveState {
+    pub node: Uuid,
+    pub destination: Uuid,
+}
+
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum Mode {
+    Normal,
+    Prompt(PromptState),
+    Description(DescriptionState),
+    Confirm(ConfirmState),
+    ColorPicker(ColorPickerState),
+    Export(ExportState),
+    ThemePicker(ThemePickerState),
+    Settings(SettingsState),
+    Help(HelpState),
+    ContextMenu(ContextMenuState),
+    MoveMove(MoveState),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct NodeDragState {
+    pub node: Uuid,
+    pub active: bool,
+    pub target: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PanDragState {
+    pub start: (u16, u16),
+    pub viewport: (i32, i32),
+}
+
+pub struct App {
+    pub paths: Paths,
+    pub config: Config,
+    pub store: Store,
+    pub keymaps: Keymaps,
+    pub theme: Theme,
+    pub ui_theme: UiTheme,
+    pub config_warnings: Vec<String>,
+    pub screen: Screen,
+    pub mode: Mode,
+    pub home: HomeState,
+    pub editor: Option<EditorState>,
+    pub clipboard: Option<SubtreeSnapshot>,
+    pub text_clipboard: String,
+    pub notice: Option<Notice>,
+    pub should_quit: bool,
+    pub mouse_capture: bool,
+    pub click: ClickTracker,
+    pub node_drag: Option<NodeDragState>,
+    pub pan_drag: Option<PanDragState>,
+    pub pending_sequence: Vec<KeyCombo>,
+    pub ui_hits: Vec<(Rect, UiHit)>,
+    pub last_area: Rect,
+    pub pending_export: Option<ExportState>,
+    pub warnings_shown: bool,
+}
+
+impl App {
+    pub fn new(paths: Paths, config: Config, store: Store, warnings: Vec<String>) -> Result<Self> {
+        let (theme, mut theme_warnings) =
+            Theme::resolve(&config.theme, config.custom_theme.as_ref());
+        let capability = ColorCapability::detect(config.color_mode);
+        let ui_theme = UiTheme::new(theme.clone(), capability);
+        let mut all_warnings = warnings;
+        all_warnings.append(&mut theme_warnings);
+        let keymaps = Keymaps::build(&config);
+        all_warnings.extend(keymaps.warnings.clone());
+        let mouse_capture = config.mouse;
+        let mut app = Self {
+            paths,
+            config,
+            store,
+            keymaps,
+            theme,
+            ui_theme,
+            config_warnings: all_warnings,
+            screen: Screen::Home,
+            mode: Mode::Normal,
+            home: HomeState::default(),
+            editor: None,
+            clipboard: None,
+            text_clipboard: String::new(),
+            notice: None,
+            should_quit: false,
+            mouse_capture,
+            click: ClickTracker::new(),
+            node_drag: None,
+            pan_drag: None,
+            pending_sequence: Vec::new(),
+            ui_hits: Vec::new(),
+            last_area: Rect::new(0, 0, 80, 24),
+            pending_export: None,
+            warnings_shown: false,
+        };
+        app.refresh_home();
+        Ok(app)
+    }
+
+    pub fn notify(&mut self, level: NoticeLevel, text: impl Into<String>) {
+        self.notice = Some(Notice {
+            text: text.into(),
+            level,
+            created: Instant::now(),
+        });
+    }
+
+    pub fn info(&mut self, text: impl Into<String>) {
+        self.notify(NoticeLevel::Info, text);
+    }
+
+    pub fn warn(&mut self, text: impl Into<String>) {
+        self.notify(NoticeLevel::Warning, text);
+    }
+
+    pub fn error(&mut self, text: impl Into<String>) {
+        self.notify(NoticeLevel::Error, text);
+    }
+
+    pub fn show_startup_warnings(&mut self) {
+        if self.warnings_shown || self.config_warnings.is_empty() {
+            return;
+        }
+        self.warnings_shown = true;
+        let message = self.config_warnings.join(" · ");
+        self.warn(message);
+    }
+
+    pub fn refresh_home(&mut self) {
+        let previous = self.home.selected_entry().and_then(MapEntry::id);
+        match self.store.list_entries() {
+            Ok(entries) => {
+                self.home.entries = entries;
+                self.home.error = None;
+            }
+            Err(err) => {
+                self.home.error = Some(err.to_string());
+                self.error(format!("Could not list mind maps: {err}"));
+            }
+        }
+        self.home.rebuild();
+        if let Some(id) = previous {
+            self.home.select_id(id);
+        }
+    }
+
+    pub fn open_map_id(&mut self, id: Uuid) -> bool {
+        match self.store.load(id) {
+            Ok(loaded) => {
+                let warning = loaded.warning;
+                let mut editor = EditorState::new(loaded.map, &self.config, warning);
+                let map_theme = editor.map.theme.clone();
+                if map_theme.is_some() {
+                    self.apply_theme_name(map_theme.as_deref().unwrap_or_default());
+                } else {
+                    self.apply_config_theme();
+                }
+                let map_id = editor.map.id;
+                let map_name = editor.map.name.clone();
+                // Select the root and fit it into view when the map opens.
+                editor.selected = editor.map.root_id;
+                editor.center_pending = true;
+                self.editor = Some(editor);
+                self.screen = Screen::Editor;
+                self.mode = Mode::Normal;
+                self.pending_sequence.clear();
+                self.sync_editor_layout();
+                self.info(format!("Opened '{map_name}'"));
+                let _ = map_id;
+                true
+            }
+            Err(err) => {
+                self.error(format!("Could not open mind map: {err}"));
+                false
+            }
+        }
+    }
+
+    pub fn open_map_by_name(&mut self, name: &str) -> bool {
+        match self.store.resolve(name) {
+            Ok(summary) => self.open_map_id(summary.id),
+            Err(err) => {
+                self.error(err.to_string());
+                false
+            }
+        }
+    }
+
+    pub fn apply_config_theme(&mut self) {
+        let name = self.config.theme.clone();
+        self.apply_theme_name(&name);
+    }
+
+    pub fn apply_theme_name(&mut self, name: &str) {
+        let (theme, warnings) = Theme::resolve(name, self.config.custom_theme.as_ref());
+        for warning in warnings {
+            self.warn(warning);
+        }
+        self.theme = theme.clone();
+        self.ui_theme = UiTheme::new(theme, ColorCapability::detect(self.config.color_mode));
+    }
+
+    pub fn sync_editor_layout(&mut self) {
+        let config = &self.config;
+        if let Some(editor) = self.editor.as_mut() {
+            if editor.layout_dirty || editor.layout.order.is_empty() {
+                editor.refresh_layout(config);
+            } else if let Some(node) = editor.layout.get(editor.selected) {
+                editor.viewport.ensure_visible(&node.rect, 2);
+            }
+        }
+    }
+
+    pub fn prepare_render(&mut self) {
+        self.sync_editor_layout();
+        if let Some(notice) = &self.notice {
+            if notice.created.elapsed() > NOTICE_TTL {
+                self.notice = None;
+            }
+        }
+    }
+
+    pub fn save_editor(&mut self, manual: bool) -> bool {
+        let save_result = {
+            let Some(editor) = self.editor.as_mut() else {
+                return true;
+            };
+            if !editor.dirty {
+                true
+            } else {
+                match self.store.save(&mut editor.map) {
+                    Ok(()) => {
+                        editor.dirty = false;
+                        editor.last_save = Instant::now();
+                        true
+                    }
+                    Err(err) => {
+                        self.error(format!("Save failed: {err}"));
+                        false
+                    }
+                }
+            }
+        };
+        if save_result && manual {
+            if let Some(editor) = &self.editor {
+                self.info(format!("Saved '{}'", editor.map.name));
+            }
+        }
+        save_result
+    }
+
+    pub fn tick(&mut self) {
+        if let Some(notice) = &self.notice {
+            if notice.created.elapsed() > NOTICE_TTL {
+                self.notice = None;
+            }
+        }
+        let should_save = self
+            .editor
+            .as_ref()
+            .map(|editor| {
+                self.config.autosave
+                    && editor.dirty
+                    && editor.last_change.elapsed() >= self.config.autosave_delay()
+                    && editor.last_change.elapsed() >= AUTOSAVE_MIN_INTERVAL
+            })
+            .unwrap_or(false);
+        if should_save {
+            self.save_editor(false);
+        }
+    }
+
+    pub fn back_to_home(&mut self) {
+        if !self.save_editor(false) {
+            self.warn("Fix the save error before leaving the editor.");
+            return;
+        }
+        let map_id = self
+            .editor
+            .as_ref()
+            .map(|editor| editor.map.id)
+            .or_else(|| match self.home.selected_entry() {
+                Some(MapEntry::Valid(summary)) => Some(summary.id),
+                _ => None,
+            });
+        self.screen = Screen::Home;
+        self.editor = None;
+        self.mode = Mode::Normal;
+        self.pending_sequence.clear();
+        self.pan_drag = None;
+        self.node_drag = None;
+        self.apply_config_theme();
+        self.refresh_home();
+        if let Some(id) = map_id {
+            self.home.select_id(id);
+        }
+    }
+
+    pub fn request_quit(&mut self) {
+        if !self.save_editor(false) {
+            self.warn("Save failed; the application stays open so no data is lost.");
+            return;
+        }
+        self.should_quit = true;
+    }
+
+    // ---------------------------------------------------------------------
+    // Keyboard routing
+    // ---------------------------------------------------------------------
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> bool {
+        if key.kind == KeyEventKind::Release {
+            return false;
+        }
+        let mode = std::mem::replace(&mut self.mode, Mode::Normal);
+        match mode {
+            Mode::Normal => {
+                self.handle_normal_key(key);
+            }
+            Mode::Prompt(mut state) => {
+                if self.handle_prompt_key(&mut state, key) {
+                    self.mode = Mode::Prompt(state);
+                }
+            }
+            Mode::Description(mut state) => {
+                if self.handle_description_key(&mut state, key) {
+                    self.mode = Mode::Description(state);
+                }
+            }
+            Mode::Confirm(mut state) => {
+                let close = self.handle_confirm_key(&mut state, key);
+                if !close {
+                    self.mode = Mode::Confirm(state);
+                }
+            }
+            Mode::ColorPicker(mut state) => {
+                if self.handle_color_key(&mut state, key) {
+                    self.mode = Mode::ColorPicker(state);
+                }
+            }
+            Mode::Export(mut state) => {
+                let keep = self.handle_export_key(&mut state, key);
+                if keep && matches!(self.mode, Mode::Normal) {
+                    self.mode = Mode::Export(state);
+                }
+            }
+            Mode::ThemePicker(mut state) => {
+                if self.handle_theme_key(&mut state, key) {
+                    self.mode = Mode::ThemePicker(state);
+                }
+            }
+            Mode::Settings(mut state) => {
+                if self.handle_settings_key(&mut state, key) {
+                    self.mode = Mode::Settings(state);
+                }
+            }
+            Mode::Help(mut state) => {
+                if self.handle_help_key(&mut state, key) {
+                    self.mode = Mode::Help(state);
+                }
+            }
+            Mode::ContextMenu(mut state) => {
+                let close = self.handle_context_key(&mut state, key);
+                if !close {
+                    self.mode = Mode::ContextMenu(state);
+                }
+            }
+            Mode::MoveMove(mut state) => {
+                let keep = self.handle_move_key(&mut state, key);
+                if keep {
+                    self.mode = Mode::MoveMove(state);
+                }
+            }
+        }
+        true
+    }
+
+    pub fn handle_paste(&mut self, text: String) -> bool {
+        self.text_clipboard = text.clone();
+        match &mut self.mode {
+            Mode::Prompt(state) => {
+                state.input.insert_str(&text);
+                state.error = None;
+                true
+            }
+            Mode::Description(state) if !state.preview => {
+                state.input.insert_str(&text);
+                state.discard_armed = false;
+                true
+            }
+            Mode::Export(state) => {
+                state.path.insert_str(&text);
+                state.error = None;
+                true
+            }
+            Mode::Help(state) if state.focus == HelpFocus::Search => {
+                state.query.insert_str(&text);
+                state.selected = 0;
+                state.scroll = 0;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_normal_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Esc {
+            self.pending_sequence.clear();
+        }
+        if self.handle_panel_scroll(key) {
+            return;
+        }
+        let context = match self.screen {
+            Screen::Home => KeyContext::Home,
+            Screen::Editor => KeyContext::Editor,
+        };
+        let Some(combo) = KeyCombo::from_event(key) else {
+            return;
+        };
+        let keymap = self.keymaps.for_context(context);
+        match resolve_sequence(keymap, &mut self.pending_sequence, combo) {
+            SequenceResult::Action(action) => self.dispatch(action),
+            SequenceResult::Pending => {}
+            SequenceResult::None => {
+                if self.pending_sequence.is_empty() {
+                    // Plain typing in normal mode is intentionally ignored.
+                }
+            }
+        }
+    }
+
+    fn handle_panel_scroll(&mut self, key: KeyEvent) -> bool {
+        let Some(editor) = self.editor.as_mut() else {
+            return false;
+        };
+        if !editor.description_panel {
+            return false;
+        }
+        match key.code {
+            KeyCode::PageUp => {
+                editor.description_scroll = editor.description_scroll.saturating_sub(6);
+                true
+            }
+            KeyCode::PageDown => {
+                editor.description_scroll = editor.description_scroll.saturating_add(6);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn dispatch(&mut self, action: Action) {
+        match action {
+            Action::Help => {
+                self.mode = Mode::Help(HelpState::new());
+                return;
+            }
+            Action::Save => {
+                if self.screen == Screen::Editor {
+                    self.save_editor(true);
+                }
+                return;
+            }
+            Action::QuitApp => {
+                self.request_quit();
+                return;
+            }
+            Action::Settings => {
+                self.mode = Mode::Settings(SettingsState {
+                    config: self.config.clone(),
+                    field: SettingField::Theme,
+                    error: None,
+                });
+                return;
+            }
+            Action::Escape => {
+                self.pending_sequence.clear();
+                if self.screen == Screen::Editor {
+                    if let Some(editor) = self.editor.as_mut() {
+                        if !editor.search_query.is_empty() {
+                            editor.search_query.clear();
+                            editor.search_hits.clear();
+                            editor.search_index = 0;
+                            return;
+                        }
+                    }
+                } else if !self.home.query.is_empty() {
+                    self.home.query.clear();
+                    self.home.rebuild();
+                    return;
+                }
+                return;
+            }
+            _ => {}
+        }
+        match self.screen {
+            Screen::Home => self.dispatch_home(action),
+            Screen::Editor => self.dispatch_editor(action),
+        }
+    }
+
+    fn dispatch_home(&mut self, action: Action) {
+        match action {
+            Action::Up => self.home.move_selection(-1),
+            Action::Down => self.home.move_selection(1),
+            Action::Open => self.open_selected_home_entry(),
+            Action::NewMap => {
+                self.mode = Mode::Prompt(PromptState::single(PromptKind::NewMap, "", false));
+            }
+            Action::RenameMap => {
+                if let Some(summary) = self.home.selected_summary() {
+                    let name = summary.name.clone();
+                    self.mode =
+                        Mode::Prompt(PromptState::single(PromptKind::RenameMap, name, false));
+                } else {
+                    self.warn("Select a readable mind map first.");
+                }
+            }
+            Action::EditMapDescription => {
+                if let Some(summary) = self.home.selected_summary() {
+                    let description = summary.description.clone().unwrap_or_default();
+                    self.mode = Mode::Prompt(PromptState::single(
+                        PromptKind::MapDescription,
+                        description,
+                        true,
+                    ));
+                } else {
+                    self.warn("Select a readable mind map first.");
+                }
+            }
+            Action::Delete => {
+                if let Some(entry) = self.home.selected_entry().cloned() {
+                    match entry {
+                        MapEntry::Valid(summary) => {
+                            self.mode = Mode::Confirm(ConfirmState {
+                                kind: ConfirmKind::DeleteMap(summary.id),
+                                yes: false,
+                                message: format!(
+                                    "Delete '{}' with {} nodes?\nThis removes the map file (backups are kept).",
+                                    summary.name, summary.node_count
+                                ),
+                            });
+                        }
+                        MapEntry::Broken(broken) => {
+                            if let Some(id) = broken.file_id {
+                                self.mode = Mode::Confirm(ConfirmState {
+                                    kind: ConfirmKind::DeleteMap(id),
+                                    yes: false,
+                                    message: format!(
+                                        "Delete the unreadable map file {}?\nThis cannot be undone.",
+                                        broken.path.display()
+                                    ),
+                                });
+                            } else {
+                                self.error(format!(
+                                    "Unreadable map has no file id: {}",
+                                    broken.path.display()
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            Action::Duplicate => self.duplicate_home_entry(),
+            Action::Search => {
+                let mut prompt =
+                    PromptState::single(PromptKind::HomeSearch, self.home.query.clone(), false);
+                prompt.original_query = self.home.query.clone();
+                self.mode = Mode::Prompt(prompt);
+            }
+            Action::Sort => {
+                self.home.sort = self.home.sort.next();
+                self.home.rebuild();
+                self.info(format!("Sorting by: {}", self.home.sort.label()));
+            }
+            Action::Import => {
+                self.mode = Mode::Prompt(PromptState::single(PromptKind::ImportPath, "", false));
+            }
+            Action::Export => self.open_export_dialog_from_home(),
+            Action::Color => self.open_map_color_picker(),
+            Action::ContextMenu => self.open_context_menu(ContextTarget::Home, (0, 0)),
+            Action::SearchNext | Action::SearchPrevious => {}
+            _ => {}
+        }
+    }
+
+    fn dispatch_editor(&mut self, action: Action) {
+        match action {
+            Action::Up => self.navigate(Direction::Up),
+            Action::Down => self.navigate(Direction::Down),
+            Action::Left => self.navigate(Direction::Left),
+            Action::Right => self.navigate(Direction::Right),
+            Action::AddChild => self.add_child(),
+            Action::AddSibling => self.add_sibling(),
+            Action::EditTitle => self.edit_selected_title(),
+            Action::EditDescription => self.edit_selected_description(),
+            Action::ToggleDescriptionPanel => {
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.description_panel = !editor.description_panel;
+                    editor.description_scroll = 0;
+                }
+                self.config.description_panel = self
+                    .editor
+                    .as_ref()
+                    .map(|editor| editor.description_panel)
+                    .unwrap_or(self.config.description_panel);
+            }
+            Action::Delete => self.confirm_delete_node(),
+            Action::Copy => self.copy_selected(),
+            Action::Cut => self.cut_selected(),
+            Action::Paste => self.paste_clipboard(),
+            Action::Duplicate => self.duplicate_selected(),
+            Action::MoveNode => self.begin_move(),
+            Action::ReorderUp => self.reorder_selected(-1),
+            Action::ReorderDown => self.reorder_selected(1),
+            Action::Color => self.open_node_color_picker(false),
+            Action::BranchColor => self.open_node_color_picker(true),
+            Action::ToggleFold => self.toggle_selected_fold(),
+            Action::FoldSubtree => self.fold_selected(true),
+            Action::UnfoldSubtree => self.fold_selected(false),
+            Action::FoldAll => self.fold_all(true),
+            Action::UnfoldAll => self.fold_all(false),
+            Action::ExpandDepthPrompt => {
+                self.mode = Mode::Prompt(PromptState::single(PromptKind::ExpandDepth, "2", false));
+            }
+            Action::Pan(direction) => self.pan(direction),
+            Action::DetailIn => self.change_detail(true),
+            Action::DetailOut => self.change_detail(false),
+            Action::Root => {
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.selected = editor.map.root_id;
+                    editor.center_pending = true;
+                }
+                self.sync_editor_layout();
+            }
+            Action::Center => self.center_selected(),
+            Action::Fit => self.fit_view(),
+            Action::Search => {
+                let query = self
+                    .editor
+                    .as_ref()
+                    .map(|editor| editor.search_query.clone())
+                    .unwrap_or_default();
+                let mut prompt = PromptState::single(PromptKind::EditorSearch, query, false);
+                prompt.original_query = self
+                    .editor
+                    .as_ref()
+                    .map(|editor| editor.search_query.clone())
+                    .unwrap_or_default();
+                self.mode = Mode::Prompt(prompt);
+            }
+            Action::SearchNext => self.jump_search(1),
+            Action::SearchPrevious => self.jump_search(-1),
+            Action::Undo => self.undo(),
+            Action::Redo => self.redo(),
+            Action::Theme => self.open_theme_picker(),
+            Action::Export => self.open_export_dialog_from_editor(),
+            Action::Layout => self.cycle_layout(),
+            Action::Home => self.back_to_home(),
+            Action::ContextMenu => {
+                let id = self.editor.as_ref().map(|editor| editor.selected);
+                let target = id.map(ContextTarget::Node).unwrap_or(ContextTarget::Canvas);
+                self.open_context_menu(target, (0, 0));
+            }
+            Action::Open
+            | Action::NewMap
+            | Action::RenameMap
+            | Action::EditMapDescription
+            | Action::Sort
+            | Action::Import => {}
+            Action::Help | Action::Save | Action::QuitApp | Action::Settings | Action::Escape => {}
+        }
+    }
+
+    fn handle_prompt_key(&mut self, state: &mut PromptState, key: KeyEvent) -> bool {
+        let multiline = state.input.multiline;
+        if key.code == KeyCode::Esc {
+            if matches!(state.kind, PromptKind::HomeSearch) {
+                self.home.query = state.original_query.clone();
+                self.home.rebuild();
+            }
+            self.pending_sequence.clear();
+            return false;
+        }
+        let submit = if multiline {
+            key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL)
+        } else {
+            key.code == KeyCode::Enter
+        };
+        if submit {
+            match self.submit_prompt(state) {
+                Ok(close) => return !close,
+                Err(err) => {
+                    state.error = Some(err.to_string());
+                    return true;
+                }
+            }
+        }
+        let width = self.prompt_text_width();
+        let height = if multiline {
+            self.prompt_text_height()
+        } else {
+            1
+        };
+        let handled = edit_text_input(
+            &mut state.input,
+            key,
+            width,
+            height,
+            &mut self.text_clipboard,
+        );
+        if handled {
+            state.error = None;
+            if matches!(state.kind, PromptKind::HomeSearch) {
+                self.home.query = state.input.text.clone();
+                self.home.rebuild();
+            }
+        }
+        true
+    }
+
+    fn prompt_text_width(&self) -> usize {
+        usize::from(
+            self.last_area
+                .width
+                .saturating_mul(8)
+                .saturating_div(10)
+                .max(20)
+                .saturating_sub(6),
+        )
+    }
+
+    fn prompt_text_height(&self) -> usize {
+        usize::from(self.last_area.height.saturating_div(3).max(4))
+    }
+
+    fn cancel_prompt(&mut self, state: &PromptState) {
+        if matches!(state.kind, PromptKind::HomeSearch) {
+            self.home.query = state.original_query.clone();
+            self.home.rebuild();
+        }
+        self.pending_sequence.clear();
+        self.mode = Mode::Normal;
+    }
+
+    fn submit_prompt(&mut self, state: &PromptState) -> Result<bool> {
+        let text = state.input.text.clone();
+        match state.kind {
+            PromptKind::NewMap => {
+                let name = crate::text::sanitize_single_line(&text);
+                if name.is_empty() {
+                    return Err(AppError::invalid("mind map name must not be empty"));
+                }
+                if self.store.name_taken(&name, None)? {
+                    return Err(AppError::invalid(format!(
+                        "a mind map named '{name}' already exists"
+                    )));
+                }
+                let mut map = MindMap::new(name.clone());
+                map.layout = self.config.layout;
+                map.color = self
+                    .store
+                    .color_for_new_map(self.store.count_summaries().unwrap_or(0));
+                self.store.save(&mut map)?;
+                self.refresh_home();
+                self.home.select_id(map.id);
+                self.info(format!("Created '{name}'"));
+                self.open_map_id(map.id);
+                Ok(true)
+            }
+            PromptKind::RenameMap => {
+                let Some(summary) = self.home.selected_summary().cloned() else {
+                    return Err(AppError::invalid("select a readable mind map first"));
+                };
+                let name = crate::text::sanitize_single_line(&text);
+                if name.is_empty() {
+                    return Err(AppError::invalid("mind map name must not be empty"));
+                }
+                if self.store.name_taken(&name, Some(summary.id))? {
+                    return Err(AppError::invalid(format!(
+                        "a mind map named '{name}' already exists"
+                    )));
+                }
+                self.store
+                    .update_metadata(summary.id, Some(&name), None, None)?;
+                self.refresh_home();
+                self.home.select_id(summary.id);
+                self.info(format!("Renamed to '{name}'"));
+                Ok(true)
+            }
+            PromptKind::MapDescription => {
+                let Some(summary) = self.home.selected_summary().cloned() else {
+                    return Err(AppError::invalid("select a readable mind map first"));
+                };
+                self.store
+                    .update_metadata(summary.id, None, Some(text.as_str()), None)?;
+                self.refresh_home();
+                self.home.select_id(summary.id);
+                self.info("Map description updated");
+                Ok(true)
+            }
+            PromptKind::NodeTitle(id) => {
+                let Some(editor) = self.editor.as_ref() else {
+                    return Err(AppError::invalid("no map is open"));
+                };
+                let command = edit_title(&editor.map, id, &text)?;
+                if let Some(command) = command {
+                    if !self.execute_editor("edit title", vec![command], Some(id)) {
+                        return Ok(true);
+                    }
+                }
+                self.sync_editor_layout();
+                Ok(true)
+            }
+            PromptKind::HomeSearch => {
+                self.home.query = text;
+                self.home.rebuild();
+                self.home.selected = 0;
+                Ok(true)
+            }
+            PromptKind::EditorSearch => self.apply_editor_search(text),
+            PromptKind::ImportPath => self.import_path(&text),
+            PromptKind::ExpandDepth => {
+                let depth = text
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| AppError::invalid("depth must be a non-negative number"))?;
+                let Some(editor) = self.editor.as_ref() else {
+                    return Err(AppError::invalid("no map is open"));
+                };
+                let commands = expand_to_depth(&editor.map, depth);
+                if commands.is_empty() {
+                    self.info("Nothing to change at that depth");
+                } else {
+                    self.execute_editor("expand to depth", commands, None);
+                    self.sync_editor_layout();
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    fn apply_editor_search(&mut self, query: String) -> Result<bool> {
+        let (count, shown_query) = {
+            let Some(editor) = self.editor.as_mut() else {
+                return Err(AppError::invalid("no map is open"));
+            };
+            editor.search_query = query;
+            editor.search_hits = if editor.search_query.trim().is_empty() {
+                Vec::new()
+            } else {
+                editor.map.search(&editor.search_query)
+            };
+            editor.search_index = 0;
+            (editor.search_hits.len(), editor.search_query.clone())
+        };
+        if count == 0 {
+            self.info(format!("No matches for '{shown_query}'"));
+        } else {
+            self.jump_search(1);
+        }
+        Ok(true)
+    }
+
+    fn import_path(&mut self, path: &str) -> Result<bool> {
+        let path = PathBuf::from(path.trim());
+        if path.as_os_str().is_empty() {
+            return Err(AppError::invalid("enter a file path"));
+        }
+        let map = import::import_path(&path)?;
+        let map = self.store.save_imported(map)?;
+        let name = map.name.clone();
+        let id = map.id;
+        self.refresh_home();
+        self.home.select_id(id);
+        self.info(format!("Imported '{name}' ({} nodes)", map.nodes.len()));
+        self.open_map_id(id);
+        Ok(true)
+    }
+
+    fn handle_description_key(&mut self, state: &mut DescriptionState, key: KeyEvent) -> bool {
+        if key.code == KeyCode::Esc {
+            if state.changed() && !state.discard_armed {
+                state.discard_armed = true;
+                self.warn("Unsaved notes: Ctrl+S saves, Esc again discards.");
+                return true;
+            }
+            return false;
+        }
+        if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.save_description(state);
+            return false;
+        }
+        if key.code == KeyCode::Tab {
+            state.preview = !state.preview;
+            return true;
+        }
+        if state.preview {
+            if key.code == KeyCode::Char('p') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                state.preview = false;
+            }
+            return true;
+        }
+        let width = self.description_text_width();
+        let height = self.description_text_height();
+        if edit_text_input(
+            &mut state.input,
+            key,
+            width,
+            height,
+            &mut self.text_clipboard,
+        ) {
+            state.discard_armed = false;
+        }
+        true
+    }
+
+    fn description_text_width(&self) -> usize {
+        usize::from(self.last_area.width.saturating_sub(8).max(20))
+    }
+
+    fn description_text_height(&self) -> usize {
+        usize::from(self.last_area.height.saturating_sub(8).max(4))
+    }
+
+    fn save_description(&mut self, state: &DescriptionState) {
+        let description = if state.input.text.trim().is_empty() {
+            None
+        } else {
+            Some(state.input.text.clone())
+        };
+        let result = {
+            let Some(editor) = self.editor.as_ref() else {
+                self.error("No map is open");
+                return;
+            };
+            edit_description(&editor.map, state.id, description)
+        };
+        match result {
+            Ok(Some(command)) => {
+                if self.execute_editor("edit notes", vec![command], Some(state.id)) {
+                    self.sync_editor_layout();
+                    self.info("Notes saved");
+                }
+            }
+            Ok(None) => {
+                self.info("Notes unchanged");
+            }
+            Err(err) => self.error(err.to_string()),
+        }
+    }
+
+    fn handle_confirm_key(&mut self, state: &mut ConfirmState, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Esc => {
+                self.cancel_confirm();
+                return true;
+            }
+            KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => {
+                state.yes = !state.yes;
+            }
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                state.yes = true;
+                self.confirm(state);
+                return true;
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') => {
+                self.cancel_confirm();
+                return true;
+            }
+            KeyCode::Enter => {
+                if state.yes {
+                    self.confirm(state);
+                } else {
+                    self.cancel_confirm();
+                }
+                return true;
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn cancel_confirm(&mut self) {
+        if let Some(export) = self.pending_export.take() {
+            self.mode = Mode::Export(export);
+        }
+    }
+
+    fn confirm(&mut self, state: &ConfirmState) {
+        match state.kind {
+            ConfirmKind::DeleteMap(id) => match self.store.delete(id) {
+                Ok(()) => {
+                    self.refresh_home();
+                    let open_map_deleted = self
+                        .editor
+                        .as_ref()
+                        .map(|editor| editor.map.id == id)
+                        .unwrap_or(false);
+                    if open_map_deleted {
+                        self.editor = None;
+                        self.screen = Screen::Home;
+                    }
+                    self.info("Mind map deleted");
+                }
+                Err(err) => self.error(format!("Delete failed: {err}")),
+            },
+            ConfirmKind::DeleteNode(id) => {
+                let result = {
+                    let Some(editor) = self.editor.as_ref() else {
+                        return;
+                    };
+                    delete_node(&editor.map, id)
+                };
+                match result {
+                    Ok(command) => {
+                        let parent = self
+                            .editor
+                            .as_ref()
+                            .and_then(|editor| editor.map.parent(id))
+                            .unwrap_or_else(|| {
+                                self.editor
+                                    .as_ref()
+                                    .map(|editor| editor.map.root_id)
+                                    .unwrap_or_default()
+                            });
+                        self.execute_editor("delete node", vec![command], Some(parent));
+                        self.sync_editor_layout();
+                        self.info("Node deleted (undo with u)");
+                    }
+                    Err(err) => self.error(err.to_string()),
+                }
+            }
+            ConfirmKind::OverwriteExport => {
+                if let Some(mut export) = self.pending_export.take() {
+                    match self.run_export(&mut export) {
+                        Ok(()) => {
+                            let format = export.format;
+                            let output = export.path.text.clone();
+                            self.info(format!("Exported {} to {output}", format.label()));
+                            self.pending_export = None;
+                            self.mode = Mode::Normal;
+                        }
+                        Err(err) => {
+                            self.error(format!("Export failed: {err}"));
+                            export.error = Some(err.to_string());
+                            self.pending_export = None;
+                            self.mode = Mode::Export(export);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_color_key(&mut self, state: &mut ColorPickerState, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Esc => return false,
+            KeyCode::Tab | KeyCode::BackTab => {
+                state.focus = match state.focus {
+                    ColorFocus::Slot => ColorFocus::Palette,
+                    ColorFocus::Palette => {
+                        if matches!(state.target, ColorTarget::Node(_)) {
+                            ColorFocus::Slot
+                        } else if state.custom.text.is_empty() {
+                            ColorFocus::Palette
+                        } else {
+                            ColorFocus::Custom
+                        }
+                    }
+                    ColorFocus::Custom => ColorFocus::Slot,
+                };
+                if matches!(state.target, ColorTarget::Map(_)) {
+                    state.focus = match state.focus {
+                        ColorFocus::Slot => ColorFocus::Palette,
+                        other => other,
+                    };
+                }
+            }
+            KeyCode::Left => match state.focus {
+                ColorFocus::Slot => state.slot = state.slot.previous(),
+                ColorFocus::Palette => state.index = state.index.saturating_sub(1),
+                ColorFocus::Custom => state.custom.move_left(false, false),
+            },
+            KeyCode::Right => match state.focus {
+                ColorFocus::Slot => state.slot = state.slot.next(),
+                ColorFocus::Palette => {
+                    state.index = (state.index + 1).min(ColorPickerState::CUSTOM_INDEX)
+                }
+                ColorFocus::Custom => state.custom.move_right(false, false),
+            },
+            KeyCode::Up if state.focus == ColorFocus::Palette => {
+                let columns = 4usize;
+                state.index = state.index.saturating_sub(columns);
+            }
+            KeyCode::Down if state.focus == ColorFocus::Palette => {
+                let columns = 4usize;
+                state.index = (state.index + columns).min(ColorPickerState::CUSTOM_INDEX);
+            }
+            KeyCode::Enter => {
+                if self.apply_color(state) {
+                    return false;
+                }
+                return true;
+            }
+            _ => {
+                if state.focus == ColorFocus::Custom
+                    && edit_text_input(
+                        &mut state.custom,
+                        key,
+                        usize::from(self.last_area.width.saturating_sub(16).max(10)),
+                        1,
+                        &mut self.text_clipboard,
+                    )
+                {
+                    state.error = None;
+                }
+            }
+        }
+        true
+    }
+
+    fn apply_color(&mut self, state: &ColorPickerState) -> bool {
+        let color = match state.index {
+            ColorPickerState::DEFAULT_INDEX => None,
+            ColorPickerState::CUSTOM_INDEX => match NodeColor::parse(&state.custom.text) {
+                Some(color) => Some(color),
+                None => {
+                    self.error("Invalid color. Use a name such as 'blue' or #rrggbb.");
+                    return false;
+                }
+            },
+            index => crate::domain::NamedColor::ALL
+                .get(index - ColorPickerState::FIRST_NAMED)
+                .copied()
+                .map(NodeColor::Named),
+        };
+        match state.target {
+            ColorTarget::Node(id) => {
+                let commands = {
+                    let Some(editor) = self.editor.as_ref() else {
+                        return false;
+                    };
+                    set_color(&editor.map, id, state.slot, color, state.branch)
+                };
+                match commands {
+                    Ok(commands) => {
+                        if commands.is_empty() {
+                            self.info("Color unchanged");
+                        } else {
+                            let label = if state.branch {
+                                "change branch color"
+                            } else {
+                                "change node color"
+                            };
+                            if !self.execute_editor(label, commands, Some(id)) {
+                                return false;
+                            }
+                            self.info(if state.branch {
+                                "Branch colors updated"
+                            } else {
+                                "Node color updated"
+                            });
+                        }
+                        true
+                    }
+                    Err(err) => {
+                        self.error(err.to_string());
+                        false
+                    }
+                }
+            }
+            ColorTarget::Map(id) => {
+                let color = color.unwrap_or(NodeColor::Named(crate::domain::NamedColor::Cyan));
+                match self.store.set_color(id, color) {
+                    Ok(_) => {
+                        self.refresh_home();
+                        self.home.select_id(id);
+                        self.info(format!("Map color set to {}", color.label()));
+                        true
+                    }
+                    Err(err) => {
+                        self.error(format!("Could not change map color: {err}"));
+                        false
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_export_key(&mut self, state: &mut ExportState, key: KeyEvent) -> bool {
+        if key.code == KeyCode::Esc {
+            return false;
+        }
+        if key.code == KeyCode::Tab {
+            state.field = state.field.next();
+            return true;
+        }
+        if key.code == KeyCode::BackTab {
+            state.field = state.field.previous();
+            return true;
+        }
+        match state.field {
+            ExportField::Path => {
+                if key.code == KeyCode::Enter {
+                    state.field = ExportField::Export;
+                } else {
+                    edit_text_input(
+                        &mut state.path,
+                        key,
+                        usize::from(self.last_area.width.saturating_sub(20).max(20)),
+                        1,
+                        &mut self.text_clipboard,
+                    );
+                }
+            }
+            ExportField::Export => {
+                if key.code == KeyCode::Enter {
+                    return self.request_export(state);
+                }
+            }
+            ExportField::Cancel => {
+                if key.code == KeyCode::Enter {
+                    return false;
+                }
+            }
+            field => {
+                let delta = match key.code {
+                    KeyCode::Left | KeyCode::Up | KeyCode::Char('h') => -1,
+                    KeyCode::Right | KeyCode::Down | KeyCode::Char('l') => 1,
+                    KeyCode::Enter | KeyCode::Char(' ') => 1,
+                    _ => 0,
+                };
+                if delta != 0 {
+                    self.cycle_export_field(state, field, delta);
+                }
+            }
+        }
+        true
+    }
+
+    fn cycle_export_field(&mut self, state: &mut ExportState, field: ExportField, delta: i32) {
+        match field {
+            ExportField::Format => {
+                let formats = ExportFormat::ALL;
+                let current = formats
+                    .iter()
+                    .position(|format| *format == state.format)
+                    .unwrap_or(0);
+                let next = ((current as i32 + delta).rem_euclid(formats.len() as i32)) as usize;
+                state.format = formats[next];
+                let path = PathBuf::from(state.path.text.trim());
+                state.path = TextArea::single_line(
+                    with_format_extension(&path, state.format)
+                        .to_string_lossy()
+                        .to_string(),
+                );
+            }
+            ExportField::Scope => {
+                state.settings.scope = match delta {
+                    d if d < 0 => match state.settings.scope {
+                        SvgScope::Entire => SvgScope::Subtree,
+                        SvgScope::Visible => SvgScope::Entire,
+                        SvgScope::Subtree => SvgScope::Visible,
+                    },
+                    _ => state.settings.scope.next(),
+                };
+            }
+            ExportField::ExpandAll => state.settings.expand_all = !state.settings.expand_all,
+            ExportField::Descriptions => {
+                state.settings.include_descriptions = !state.settings.include_descriptions
+            }
+            ExportField::Title => state.settings.include_title = !state.settings.include_title,
+            ExportField::Dates => state.settings.include_dates = !state.settings.include_dates,
+            ExportField::FoldIndicators => {
+                state.settings.include_fold_indicators = !state.settings.include_fold_indicators
+            }
+            ExportField::Background => state.settings.background = state.settings.background.next(),
+            ExportField::Theme => state.settings.theme = state.settings.theme.next(),
+            ExportField::Connections => {
+                state.settings.connections = match state.settings.connections {
+                    ConnectionStyle::Curved => {
+                        if delta > 0 {
+                            ConnectionStyle::Orthogonal
+                        } else {
+                            ConnectionStyle::Straight
+                        }
+                    }
+                    ConnectionStyle::Straight => {
+                        if delta > 0 {
+                            ConnectionStyle::Curved
+                        } else {
+                            ConnectionStyle::Orthogonal
+                        }
+                    }
+                    ConnectionStyle::Orthogonal => {
+                        if delta > 0 {
+                            ConnectionStyle::Straight
+                        } else {
+                            ConnectionStyle::Curved
+                        }
+                    }
+                };
+            }
+            ExportField::Path | ExportField::Export | ExportField::Cancel => {}
+        }
+    }
+
+    /// Validate and start an export. Returns `true` when the dialog should stay
+    /// open (validation/export error), `false` when it was closed or replaced by
+    /// the overwrite confirmation.
+    fn request_export(&mut self, state: &mut ExportState) -> bool {
+        let path = PathBuf::from(state.path.text.trim());
+        if path.as_os_str().is_empty() {
+            state.error = Some("Enter an output path".into());
+            return true;
+        }
+        let format = state.format;
+        let corrected = with_format_extension(&path, format);
+        state.path = TextArea::single_line(corrected.to_string_lossy().to_string());
+        if state.settings.scope == SvgScope::Subtree {
+            state.settings.subtree_root = self.editor.as_ref().map(|editor| editor.selected);
+        } else {
+            state.settings.subtree_root = None;
+        }
+        if crate::export::would_overwrite(&corrected) {
+            let message = format!("Overwrite existing file?\n{}", corrected.display());
+            self.pending_export = Some(state.clone());
+            self.mode = Mode::Confirm(ConfirmState {
+                kind: ConfirmKind::OverwriteExport,
+                yes: false,
+                message,
+            });
+            return false;
+        }
+        match self.run_export(state) {
+            Ok(()) => {
+                self.info(format!(
+                    "Exported {} to {}",
+                    format.label(),
+                    corrected.display()
+                ));
+                state.error = None;
+                self.mode = Mode::Normal;
+                false
+            }
+            Err(err) => {
+                state.error = Some(err.to_string());
+                self.error(format!("Export failed: {err}"));
+                true
+            }
+        }
+    }
+
+    fn run_export(&mut self, state: &mut ExportState) -> Result<()> {
+        let map = if state.from_home {
+            match state.map_id {
+                Some(id) => self.store.load(id)?.map,
+                None => {
+                    return Err(AppError::invalid("no mind map selected"));
+                }
+            }
+        } else if let Some(editor) = &self.editor {
+            editor.map.clone()
+        } else {
+            return Err(AppError::invalid("no mind map is open"));
+        };
+        let output = PathBuf::from(state.path.text.trim());
+        export_to_file(&map, state.format, &state.settings, &self.theme, &output)
+    }
+
+    fn handle_theme_key(&mut self, state: &mut ThemePickerState, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Esc => return false,
+            KeyCode::Up | KeyCode::Char('k') => {
+                state.index = state.index.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                state.index = (state.index + 1).min(state.names.len().saturating_sub(1));
+            }
+            KeyCode::Enter => {
+                if let Some(name) = state.names.get(state.index).cloned() {
+                    self.apply_theme_name(&name);
+                    if let Some(editor) = self.editor.as_mut() {
+                        editor.map.theme = Some(name.clone());
+                        editor.mark_changed();
+                    }
+                    self.info(format!("Theme: {}", Theme::display_name(&name)));
+                }
+                return false;
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn handle_settings_key(&mut self, state: &mut SettingsState, key: KeyEvent) -> bool {
+        if key.code == KeyCode::Esc {
+            return false;
+        }
+        if key.code == KeyCode::Tab {
+            state.field = state.field.next();
+            return true;
+        }
+        if key.code == KeyCode::BackTab {
+            state.field = state.field.previous();
+            return true;
+        }
+        if state.field == SettingField::Save {
+            if key.code == KeyCode::Enter && self.save_settings(state) {
+                return false;
+            }
+            return true;
+        }
+        if state.field == SettingField::Cancel {
+            if key.code == KeyCode::Enter {
+                return false;
+            }
+            return true;
+        }
+        let direction = match key.code {
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('-') => -1,
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Char('+') | KeyCode::Char('=') => 1,
+            KeyCode::Enter | KeyCode::Char(' ') => 1,
+            _ => 0,
+        };
+        if direction != 0 {
+            adjust_setting(&mut state.config, state.field, direction);
+            state.error = None;
+        }
+        true
+    }
+
+    fn save_settings(&mut self, state: &mut SettingsState) -> bool {
+        let mut config = state.config.clone();
+        config.normalize();
+        if let Err(err) = config.save_to(&self.paths.config_file) {
+            state.error = Some(format!("Could not save configuration: {err}"));
+            return false;
+        }
+        self.config = config.clone();
+        self.store.backup_retention = config.backup_retention;
+        if let Some(editor) = self.editor.as_mut() {
+            editor.history.set_limit(config.history_limit.max(1));
+            editor.description_panel = config.description_panel;
+            editor.show_minimap = config.show_minimap;
+            editor.layout_dirty = true;
+        }
+        self.mouse_capture = config.mouse;
+        if self
+            .editor
+            .as_ref()
+            .and_then(|editor| editor.map.theme.clone())
+            .is_none()
+        {
+            self.apply_config_theme();
+        }
+        self.info("Settings saved");
+        true
+    }
+
+    fn handle_help_key(&mut self, state: &mut HelpState, key: KeyEvent) -> bool {
+        if key.code == KeyCode::Esc {
+            return false;
+        }
+        if state.focus == HelpFocus::Search {
+            if key.code == KeyCode::Tab {
+                state.focus = HelpFocus::List;
+                return true;
+            }
+            if key.code == KeyCode::Enter {
+                state.focus = HelpFocus::List;
+                return true;
+            }
+            let width = usize::from(self.last_area.width.saturating_sub(12).max(20));
+            edit_text_input(&mut state.query, key, width, 1, &mut self.text_clipboard);
+            state.selected = 0;
+            state.scroll = 0;
+        } else {
+            if key.code == KeyCode::Char('/') {
+                state.focus = HelpFocus::Search;
+                return true;
+            }
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    state.selected = state.selected.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    state.selected = state.selected.saturating_add(1);
+                }
+                KeyCode::PageUp => {
+                    state.scroll = state.scroll.saturating_sub(8);
+                }
+                KeyCode::PageDown => {
+                    state.scroll = state.scroll.saturating_add(8);
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
+    fn handle_context_key(&mut self, state: &mut ContextMenuState, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Esc => return true,
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.context_move(state, -1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.context_move(state, 1);
+            }
+            KeyCode::Enter => {
+                if let Some(item) = state.items.get(state.selected) {
+                    if item.enabled {
+                        let action = item.action;
+                        self.mode = Mode::Normal;
+                        self.dispatch(action);
+                    }
+                }
+                return true;
+            }
+            KeyCode::Char('q') => return true,
+            _ => {}
+        }
+        false
+    }
+
+    fn context_move(&self, state: &mut ContextMenuState, delta: isize) {
+        if state.items.is_empty() {
+            return;
+        }
+        let mut index = state.selected as isize;
+        loop {
+            index += delta;
+            if index < 0 {
+                index = state.items.len() as isize - 1;
+            }
+            if index >= state.items.len() as isize {
+                index = 0;
+            }
+            if state.items[index as usize].enabled {
+                state.selected = index as usize;
+                return;
+            }
+            if index as usize == state.selected {
+                return;
+            }
+        }
+    }
+
+    fn handle_move_key(&mut self, state: &mut MoveState, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Esc => false,
+            KeyCode::Enter => {
+                self.finish_move(*state);
+                false
+            }
+            KeyCode::Up => {
+                self.move_destination(state, Direction::Up);
+                true
+            }
+            KeyCode::Down => {
+                self.move_destination(state, Direction::Down);
+                true
+            }
+            KeyCode::Left => {
+                self.move_destination(state, Direction::Left);
+                true
+            }
+            KeyCode::Right => {
+                self.move_destination(state, Direction::Right);
+                true
+            }
+            _ => true,
+        }
+    }
+
+    fn move_destination(&mut self, state: &mut MoveState, direction: Direction) {
+        let next = self
+            .editor
+            .as_ref()
+            .and_then(|editor| find_in_direction(&editor.layout, state.destination, direction));
+        if let Some(next) = next {
+            state.destination = next;
+            let rect = self
+                .editor
+                .as_ref()
+                .and_then(|editor| editor.layout.get(next))
+                .map(|node| node.rect);
+            if let (Some(rect), Some(editor)) = (rect, self.editor.as_mut()) {
+                editor.viewport.ensure_visible(&rect, 2);
+            }
+        }
+    }
+
+    fn finish_move(&mut self, state: MoveState) {
+        let result = {
+            let Some(editor) = self.editor.as_ref() else {
+                return;
+            };
+            if state.node == state.destination {
+                return;
+            }
+            let index = editor
+                .map
+                .children(state.destination)
+                .map(|children| children.len())
+                .unwrap_or(0);
+            move_node(&editor.map, state.node, state.destination, index)
+        };
+        match result {
+            Ok(command) => {
+                if self.execute_editor("move node", vec![command], Some(state.node)) {
+                    self.sync_editor_layout();
+                    self.info("Node moved");
+                }
+            }
+            Err(err) => self.error(err.to_string()),
+        }
+    }
+
+    fn handle_color_mouse_row(&mut self, state: &mut ColorPickerState, index: usize) -> bool {
+        state.index = index.min(ColorPickerState::CUSTOM_INDEX);
+        state.focus = if state.index == ColorPickerState::CUSTOM_INDEX {
+            ColorFocus::Custom
+        } else {
+            ColorFocus::Palette
+        };
+        self.apply_color(state)
+    }
+
+    // ---------------------------------------------------------------------
+    // Editor commands
+    // ---------------------------------------------------------------------
+
+    fn execute_editor(
+        &mut self,
+        label: &str,
+        commands: Vec<EditCommand>,
+        select: Option<Uuid>,
+    ) -> bool {
+        let outcome = {
+            let Some(editor) = self.editor.as_mut() else {
+                return false;
+            };
+            match history::execute(&mut editor.map, &mut editor.history, label, commands) {
+                Ok(()) => {
+                    if let Some(id) = select {
+                        if editor.map.contains(id) {
+                            editor.selected = id;
+                        }
+                    }
+                    if !editor.map.contains(editor.selected) {
+                        editor.selected = editor.map.root_id;
+                    }
+                    editor.mark_changed();
+                    editor.layout_dirty = true;
+                    if !editor.search_query.trim().is_empty() {
+                        editor.search_hits = editor.map.search(&editor.search_query);
+                        editor.search_index = 0;
+                    }
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            }
+        };
+        match outcome {
+            Ok(()) => {
+                let config = &self.config;
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.refresh_layout(config);
+                }
+                true
+            }
+            Err(err) => {
+                self.error(err.to_string());
+                false
+            }
+        }
+    }
+
+    pub fn navigate(&mut self, direction: Direction) {
+        self.sync_editor_layout();
+        let Some(editor) = self.editor.as_ref() else {
+            return;
+        };
+        let Some(next) = find_in_direction(&editor.layout, editor.selected, direction) else {
+            return;
+        };
+        let rect = editor.layout.get(next).map(|node| node.rect);
+        if let Some(editor) = self.editor.as_mut() {
+            editor.selected = next;
+            editor.description_scroll = 0;
+            if let Some(rect) = rect {
+                editor.viewport.ensure_visible(&rect, 2);
+            }
+        }
+    }
+
+    fn add_child(&mut self) {
+        let command = {
+            let Some(editor) = self.editor.as_ref() else {
+                return;
+            };
+            create_child(&editor.map, editor.selected, "New idea", None)
+        };
+        match command {
+            Ok(command) => {
+                let id = created_id(&command);
+                if self.execute_editor("add child", vec![command], id) {
+                    self.sync_editor_layout();
+                    if let Some(id) = id {
+                        self.edit_title_for(id);
+                    }
+                }
+            }
+            Err(err) => self.error(err.to_string()),
+        }
+    }
+
+    fn add_sibling(&mut self) {
+        let command = {
+            let Some(editor) = self.editor.as_ref() else {
+                return;
+            };
+            create_sibling(&editor.map, editor.selected, "New idea")
+        };
+        match command {
+            Ok(command) => {
+                let id = created_id(&command);
+                if self.execute_editor("add sibling", vec![command], id) {
+                    self.sync_editor_layout();
+                    if let Some(id) = id {
+                        self.edit_title_for(id);
+                    }
+                }
+            }
+            Err(err) => self.error(err.to_string()),
+        }
+    }
+
+    fn created_id_command(command: &EditCommand) -> Option<Uuid> {
+        match command {
+            EditCommand::CreateNode { node, .. } => Some(node.id),
+            EditCommand::InsertSubtree { root, .. } => Some(*root),
+            _ => None,
+        }
+    }
+
+    fn edit_title_for(&mut self, id: Uuid) {
+        let title = self
+            .editor
+            .as_ref()
+            .and_then(|editor| editor.map.get(id))
+            .map(|node| node.title.clone())
+            .unwrap_or_default();
+        let mut prompt = PromptState::single(PromptKind::NodeTitle(id), title, false);
+        // New nodes are created with a default title; selecting it means
+        // typing replaces the placeholder instead of appending to it.
+        prompt.input.select_all();
+        self.mode = Mode::Prompt(prompt);
+    }
+
+    fn edit_selected_title(&mut self) {
+        if let Some(editor) = &self.editor {
+            self.edit_title_for(editor.selected);
+        }
+    }
+
+    fn edit_selected_description(&mut self) {
+        let Some(editor) = self.editor.as_ref() else {
+            return;
+        };
+        let Some(node) = editor.map.get(editor.selected) else {
+            return;
+        };
+        let original = node.description.clone().unwrap_or_default();
+        self.mode = Mode::Description(DescriptionState {
+            id: node.id,
+            title: node.title.clone(),
+            input: TextArea::new(original.clone(), true),
+            preview: false,
+            discard_armed: false,
+            original,
+        });
+    }
+
+    fn confirm_delete_node(&mut self) {
+        let Some(editor) = self.editor.as_ref() else {
+            return;
+        };
+        let Some(node) = editor.map.get(editor.selected) else {
+            return;
+        };
+        if editor.selected == editor.map.root_id {
+            self.warn("The primary root node cannot be deleted.");
+            return;
+        }
+        let count = editor.map.descendant_count(editor.selected);
+        self.mode = Mode::Confirm(ConfirmState {
+            kind: ConfirmKind::DeleteNode(editor.selected),
+            yes: false,
+            message: format!(
+                "Delete '{}' and {} descendant nodes?\nThe operation can be undone with u.",
+                node.title, count
+            ),
+        });
+    }
+
+    fn duplicate_selected(&mut self) {
+        let result = {
+            let Some(editor) = self.editor.as_ref() else {
+                return;
+            };
+            duplicate_node(&editor.map, editor.selected)
+        };
+        match result {
+            Ok(command) => {
+                let id = Self::created_id_command(&command);
+                if self.execute_editor("duplicate subtree", vec![command], id) {
+                    self.sync_editor_layout();
+                    self.info("Subtree duplicated");
+                }
+            }
+            Err(err) => self.error(err.to_string()),
+        }
+    }
+
+    fn copy_selected(&mut self) {
+        let result = {
+            let Some(editor) = self.editor.as_ref() else {
+                return;
+            };
+            editor.map.subtree_snapshot(editor.selected)
+        };
+        match result {
+            Ok(snapshot) => {
+                let count = snapshot.node_count();
+                self.clipboard = Some(snapshot);
+                self.info(format!("Copied {count} node(s)"));
+            }
+            Err(err) => self.error(err.to_string()),
+        }
+    }
+
+    fn cut_selected(&mut self) {
+        let result = (|| -> Result<(SubtreeSnapshot, EditCommand)> {
+            let Some(editor) = self.editor.as_ref() else {
+                return Err(AppError::invalid("no map is open"));
+            };
+            if editor.selected == editor.map.root_id {
+                return Err(AppError::invalid(
+                    "use the home page to duplicate or remove a whole map",
+                ));
+            }
+            let snapshot = editor.map.subtree_snapshot(editor.selected)?;
+            let command = delete_node(&editor.map, editor.selected)?;
+            Ok((snapshot, command))
+        })();
+        match result {
+            Ok((snapshot, command)) => {
+                let count = snapshot.node_count();
+                self.clipboard = Some(snapshot);
+                let parent = self
+                    .editor
+                    .as_ref()
+                    .and_then(|editor| editor.map.parent(editor.selected))
+                    .unwrap_or_default();
+                if self.execute_editor("cut subtree", vec![command], Some(parent)) {
+                    self.sync_editor_layout();
+                    self.info(format!("Cut {count} node(s)"));
+                }
+            }
+            Err(err) => self.error(err.to_string()),
+        }
+    }
+
+    fn paste_clipboard(&mut self) {
+        let Some(snapshot) = self.clipboard.clone() else {
+            self.warn("Clipboard is empty. Copy a subtree first with y.");
+            return;
+        };
+        let command = {
+            let Some(editor) = self.editor.as_ref() else {
+                return;
+            };
+            paste_subtree(&editor.map, &snapshot, editor.selected, None)
+        };
+        match command {
+            Ok(command) => {
+                let id = Self::created_id_command(&command);
+                if self.execute_editor("paste subtree", vec![command], id) {
+                    self.sync_editor_layout();
+                    self.info(format!("Pasted {} node(s)", snapshot.node_count()));
+                }
+            }
+            Err(err) => self.error(err.to_string()),
+        }
+    }
+
+    fn begin_move(&mut self) {
+        let Some(editor) = self.editor.as_ref() else {
+            return;
+        };
+        if editor.selected == editor.map.root_id {
+            self.warn("The root node cannot be moved.");
+            return;
+        }
+        self.mode = Mode::MoveMove(MoveState {
+            node: editor.selected,
+            destination: editor.selected,
+        });
+    }
+
+    fn reorder_selected(&mut self, delta: isize) {
+        let result = {
+            let Some(editor) = self.editor.as_ref() else {
+                return;
+            };
+            reorder_sibling(&editor.map, editor.selected, delta)
+        };
+        match result {
+            Ok(Some(command)) => {
+                if self.execute_editor("reorder node", vec![command], None) {
+                    self.sync_editor_layout();
+                }
+            }
+            Ok(None) => self.info("Node cannot move further in that direction"),
+            Err(err) => self.error(err.to_string()),
+        }
+    }
+
+    fn open_node_color_picker(&mut self, branch: bool) {
+        let Some(editor) = self.editor.as_ref() else {
+            return;
+        };
+        self.mode = Mode::ColorPicker(ColorPickerState::new(
+            ColorTarget::Node(editor.selected),
+            ColorSlot::Foreground,
+            branch,
+        ));
+    }
+
+    fn open_map_color_picker(&mut self) {
+        let Some(summary) = self.home.selected_summary() else {
+            self.warn("Select a readable mind map first.");
+            return;
+        };
+        self.mode = Mode::ColorPicker(ColorPickerState::new(
+            ColorTarget::Map(summary.id),
+            ColorSlot::Foreground,
+            false,
+        ));
+    }
+
+    fn toggle_selected_fold(&mut self) {
+        let result = {
+            let Some(editor) = self.editor.as_ref() else {
+                return;
+            };
+            toggle_fold(&editor.map, editor.selected)
+        };
+        match result {
+            Ok(Some(command)) => {
+                if self.execute_editor("fold", vec![command], None) {
+                    self.sync_editor_layout();
+                }
+            }
+            Ok(None) => self.info("This node has no children to fold"),
+            Err(err) => self.error(err.to_string()),
+        }
+    }
+
+    fn fold_selected(&mut self, collapsed: bool) {
+        let commands = {
+            let Some(editor) = self.editor.as_ref() else {
+                return;
+            };
+            set_collapsed_branch(&editor.map, editor.selected, collapsed)
+        };
+        match commands {
+            Ok(commands) => {
+                if !commands.is_empty() {
+                    self.execute_editor(
+                        if collapsed {
+                            "fold subtree"
+                        } else {
+                            "unfold subtree"
+                        },
+                        commands,
+                        None,
+                    );
+                    self.sync_editor_layout();
+                    self.ensure_selection_visible();
+                }
+            }
+            Err(err) => self.error(err.to_string()),
+        }
+    }
+
+    fn fold_all(&mut self, collapsed: bool) {
+        let commands = {
+            let Some(editor) = self.editor.as_ref() else {
+                return;
+            };
+            set_all_folded(&editor.map, collapsed)
+        };
+        if commands.is_empty() {
+            self.info("Nothing to fold");
+            return;
+        }
+        self.execute_editor(
+            if collapsed { "fold all" } else { "unfold all" },
+            commands,
+            None,
+        );
+        self.sync_editor_layout();
+        if collapsed {
+            if let Some(editor) = self.editor.as_mut() {
+                editor.selected = editor.map.root_id;
+            }
+        }
+        self.ensure_selection_visible();
+    }
+
+    fn ensure_selection_visible(&mut self) {
+        self.sync_editor_layout();
+        let replacement = {
+            let Some(editor) = self.editor.as_ref() else {
+                return;
+            };
+            if editor.map.is_visible(editor.selected) {
+                None
+            } else {
+                Some(
+                    editor
+                        .map
+                        .ancestors(editor.selected)
+                        .into_iter()
+                        .find(|id| editor.map.is_visible(*id))
+                        .unwrap_or(editor.map.root_id),
+                )
+            }
+        };
+        if let (Some(replacement), Some(editor)) = (replacement, self.editor.as_mut()) {
+            editor.selected = replacement;
+        }
+    }
+
+    fn pan(&mut self, direction: Direction) {
+        let (dx, dy) = direction.delta();
+        if let Some(editor) = self.editor.as_mut() {
+            editor.viewport.pan(dx * PAN_STEP, dy * PAN_STEP);
+            editor
+                .viewport
+                .clamp_to_bounds(&editor.layout.bounds, PAN_STEP);
+        }
+    }
+
+    fn change_detail(&mut self, increase: bool) {
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        editor.detail = if increase {
+            editor.detail.increase()
+        } else {
+            editor.detail.decrease()
+        };
+        editor.layout_dirty = true;
+        let label = editor.detail.label();
+        self.sync_editor_layout();
+        self.info(format!("Canvas detail: {label}"));
+    }
+
+    fn center_selected(&mut self) {
+        self.sync_editor_layout();
+        if let Some(editor) = self.editor.as_mut() {
+            if let Some(node) = editor.layout.get(editor.selected) {
+                let rect = node.rect;
+                editor.viewport.center_on(&rect);
+                editor
+                    .viewport
+                    .clamp_to_bounds(&editor.layout.bounds, PAN_STEP);
+            }
+        }
+    }
+
+    fn fit_view(&mut self) {
+        self.sync_editor_layout();
+        if let Some(editor) = self.editor.as_mut() {
+            let bounds = editor.layout.bounds;
+            editor.viewport.show_from(&bounds);
+            editor.viewport.clamp_to_bounds(&bounds, PAN_STEP);
+            self.info("Fit map to view");
+        }
+    }
+
+    fn jump_search(&mut self, delta: isize) {
+        let target = {
+            let Some(editor) = self.editor.as_ref() else {
+                return;
+            };
+            if editor.search_hits.is_empty() {
+                if editor.search_query.is_empty() {
+                    self.info("Press / to search nodes");
+                } else {
+                    self.info(format!("No matches for '{}'", editor.search_query));
+                }
+                return;
+            }
+            let len = editor.search_hits.len() as isize;
+            let next = (editor.search_index as isize + delta).rem_euclid(len) as usize;
+            (editor.search_hits[next].id, next)
+        };
+        let commands = {
+            let Some(editor) = self.editor.as_ref() else {
+                return;
+            };
+            reveal_ancestors(&editor.map, target.0)
+        };
+        if !commands.is_empty()
+            && !self.execute_editor("reveal search result", commands, Some(target.0))
+        {
+            return;
+        }
+        self.sync_editor_layout();
+        if let Some(editor) = self.editor.as_mut() {
+            editor.selected = target.0;
+            editor.search_index = target.1;
+            if let Some(node) = editor.layout.get(target.0) {
+                let rect = node.rect;
+                editor.viewport.center_on(&rect);
+                editor
+                    .viewport
+                    .clamp_to_bounds(&editor.layout.bounds, PAN_STEP);
+            }
+        }
+        let label = self
+            .editor
+            .as_ref()
+            .and_then(|editor| editor.search_hits.get(target.1))
+            .map(|hit| hit.title.clone())
+            .unwrap_or_default();
+        if !label.is_empty() {
+            self.info(label);
+        }
+    }
+
+    fn undo(&mut self) {
+        let outcome = {
+            let Some(editor) = self.editor.as_mut() else {
+                return;
+            };
+            match editor.history.undo(&mut editor.map) {
+                Ok(Some(label)) => Ok(label),
+                Ok(None) => Err(String::new()),
+                Err(err) => Err(err.to_string()),
+            }
+        };
+        match outcome {
+            Ok(label) => {
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.mark_changed();
+                    editor.layout_dirty = true;
+                    if !editor.map.contains(editor.selected) {
+                        editor.selected = editor.map.root_id;
+                    }
+                }
+                self.sync_editor_layout();
+                self.info(format!("Undid {label}"));
+            }
+            Err(message) if !message.is_empty() => self.error(message),
+            Err(_) => self.info("Nothing to undo"),
+        }
+    }
+
+    fn redo(&mut self) {
+        let outcome = {
+            let Some(editor) = self.editor.as_mut() else {
+                return;
+            };
+            match editor.history.redo(&mut editor.map) {
+                Ok(Some(label)) => Ok(label),
+                Ok(None) => Err(String::new()),
+                Err(err) => Err(err.to_string()),
+            }
+        };
+        match outcome {
+            Ok(label) => {
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.mark_changed();
+                    editor.layout_dirty = true;
+                    if !editor.map.contains(editor.selected) {
+                        editor.selected = editor.map.root_id;
+                    }
+                }
+                self.sync_editor_layout();
+                self.info(format!("Redid {label}"));
+            }
+            Err(message) if !message.is_empty() => self.error(message),
+            Err(_) => self.info("Nothing to redo"),
+        }
+    }
+
+    fn cycle_layout(&mut self) {
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        let kind = editor.map.layout.next();
+        editor.map.layout = kind;
+        editor.map.touch();
+        editor.mark_changed();
+        editor.layout_dirty = true;
+        let label = kind.label();
+        self.sync_editor_layout();
+        self.info(format!("Layout: {label}"));
+    }
+
+    fn open_theme_picker(&mut self) {
+        let current = self
+            .editor
+            .as_ref()
+            .and_then(|editor| editor.map.theme.clone())
+            .unwrap_or_else(|| self.config.theme.clone());
+        let mut names = Theme::all_names()
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect::<Vec<_>>();
+        if self.config.custom_theme.is_some() {
+            names.push("custom".into());
+        }
+        let index = names
+            .iter()
+            .position(|name| name.eq_ignore_ascii_case(&current))
+            .or_else(|| {
+                let resolved = self.theme.name.to_ascii_lowercase();
+                names
+                    .iter()
+                    .position(|name| name.eq_ignore_ascii_case(&resolved))
+            })
+            .unwrap_or(0);
+        self.mode = Mode::ThemePicker(ThemePickerState { names, index });
+    }
+
+    fn duplicate_home_entry(&mut self) {
+        let Some(summary) = self.home.selected_summary().cloned() else {
+            self.warn("Select a readable mind map first.");
+            return;
+        };
+        match self.store.duplicate(summary.id) {
+            Ok(map) => {
+                let id = map.id;
+                let name = map.name.clone();
+                self.refresh_home();
+                self.home.select_id(id);
+                self.info(format!("Duplicated as '{name}'"));
+            }
+            Err(err) => self.error(format!("Duplicate failed: {err}")),
+        }
+    }
+
+    fn open_selected_home_entry(&mut self) {
+        match self.home.selected_entry().cloned() {
+            Some(MapEntry::Valid(summary)) => {
+                self.open_map_id(summary.id);
+            }
+            Some(MapEntry::Broken(broken)) => {
+                self.error(format!(
+                    "This file cannot be read: {} ({})",
+                    broken.path.display(),
+                    broken.error
+                ));
+            }
+            None => self.info("No mind map selected. Press n to create one."),
+        }
+    }
+
+    fn open_export_dialog_from_home(&mut self) {
+        let Some(summary) = self.home.selected_summary().cloned() else {
+            self.warn("Select a readable mind map first.");
+            return;
+        };
+        let format = ExportFormat::Svg;
+        let path = std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(default_filename(&summary.name, format));
+        let mut state = ExportState::new(format, path, summary.name.clone());
+        state.map_id = Some(summary.id);
+        state.from_home = true;
+        state.settings.scope = SvgScope::Entire;
+        self.pending_export = None;
+        self.mode = Mode::Export(state);
+    }
+
+    fn open_export_dialog_from_editor(&mut self) {
+        let Some(editor) = self.editor.as_ref() else {
+            return;
+        };
+        let format = ExportFormat::Svg;
+        let path = std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(default_filename(&editor.map.name, format));
+        let state = ExportState::new(format, path, editor.map.name.clone());
+        self.pending_export = None;
+        self.mode = Mode::Export(state);
+    }
+
+    fn open_context_menu(&mut self, target: ContextTarget, position: (u16, u16)) {
+        let items = self.build_context_items(target);
+        if items.is_empty() {
+            return;
+        }
+        let selected = items.iter().position(|item| item.enabled).unwrap_or(0);
+        self.mode = Mode::ContextMenu(ContextMenuState {
+            target,
+            items,
+            selected,
+            position,
+            size: (0, 0),
+        });
+    }
+
+    fn build_context_items(&self, target: ContextTarget) -> Vec<ContextItem> {
+        let mut items = Vec::new();
+        let context = match target {
+            ContextTarget::Home => KeyContext::Home,
+            _ => KeyContext::Editor,
+        };
+        let mut push = |action: Action, label: &str, enabled: bool| {
+            let hint = self.keymaps.for_context(context).label_for(action);
+            items.push(ContextItem {
+                action,
+                label: label.to_string(),
+                hint,
+                enabled,
+            });
+        };
+        match target {
+            ContextTarget::Home => {
+                let has_valid = self.home.selected_summary().is_some();
+                push(Action::Open, "Open mind map", has_valid);
+                push(Action::NewMap, "New mind map", true);
+                push(Action::RenameMap, "Rename map", has_valid);
+                push(
+                    Action::EditMapDescription,
+                    "Edit map description",
+                    has_valid,
+                );
+                push(Action::Duplicate, "Duplicate map", has_valid);
+                push(Action::Color, "Change map color", has_valid);
+                push(Action::Export, "Export map", has_valid);
+                push(
+                    Action::Delete,
+                    "Delete map",
+                    self.home.selected_entry().is_some(),
+                );
+                push(Action::Import, "Import map", true);
+                push(Action::Sort, "Change sorting", true);
+                push(Action::Settings, "Settings", true);
+                push(Action::Help, "Help", true);
+            }
+            ContextTarget::Node(_) | ContextTarget::Canvas => {
+                let Some(editor) = self.editor.as_ref() else {
+                    return items;
+                };
+                let id = editor.selected;
+                let node = editor.map.get(id);
+                let is_root = id == editor.map.root_id;
+                let has_children = node.map(|n| !n.children.is_empty()).unwrap_or(false);
+                push(Action::EditTitle, "Edit title", node.is_some());
+                push(Action::EditDescription, "Edit notes", node.is_some());
+                push(Action::AddChild, "Add child", node.is_some());
+                push(
+                    Action::AddSibling,
+                    "Add sibling",
+                    node.is_some() && !is_root,
+                );
+                push(
+                    Action::Duplicate,
+                    "Duplicate subtree",
+                    node.is_some() && !is_root,
+                );
+                push(Action::Cut, "Cut subtree", node.is_some() && !is_root);
+                push(Action::Copy, "Copy subtree", node.is_some());
+                push(Action::Paste, "Paste into node", self.clipboard.is_some());
+                push(Action::MoveNode, "Move node…", node.is_some() && !is_root);
+                push(
+                    Action::ReorderUp,
+                    "Move sibling up",
+                    node.is_some() && !is_root,
+                );
+                push(
+                    Action::ReorderDown,
+                    "Move sibling down",
+                    node.is_some() && !is_root,
+                );
+                push(Action::Color, "Node color…", node.is_some());
+                push(Action::BranchColor, "Branch color…", node.is_some());
+                push(Action::ToggleFold, "Fold / unfold", has_children);
+                push(Action::Center, "Center on node", node.is_some());
+                push(Action::Delete, "Delete subtree", node.is_some() && !is_root);
+            }
+        }
+        items
+    }
+
+    // ---------------------------------------------------------------------
+    // Mouse routing
+    // ---------------------------------------------------------------------
+
+    pub fn handle_mouse(&mut self, event: MouseEvent) -> bool {
+        match &self.mode {
+            Mode::Normal => self.handle_normal_mouse(event),
+            Mode::ContextMenu(_) => self.handle_context_mouse(event),
+            Mode::MoveMove(_) => self.handle_move_mouse(event),
+            Mode::Prompt(_) | Mode::Export(_) | Mode::Help(_) => {
+                self.handle_dialog_mouse(event);
+                true
+            }
+            Mode::Description(_) => {
+                self.handle_dialog_mouse(event);
+                true
+            }
+            Mode::Confirm(_) | Mode::ColorPicker(_) | Mode::ThemePicker(_) | Mode::Settings(_) => {
+                self.handle_dialog_mouse(event);
+                true
+            }
+        }
+    }
+
+    fn handle_dialog_mouse(&mut self, event: MouseEvent) {
+        if !matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) {
+            return;
+        }
+        let Some(hit) = crate::ui::widgets::hit_at(&self.ui_hits, event.column, event.row) else {
+            return;
+        };
+        match hit {
+            UiHit::Action(action) => self.dispatch_dialog_action(action),
+            UiHit::Button(Button::Confirm) => self.activate_dialog_button(true),
+            UiHit::Button(Button::Cancel) => self.activate_dialog_button(false),
+            UiHit::Button(Button::Browse)
+            | UiHit::Button(Button::Next)
+            | UiHit::Button(Button::Previous) => {}
+            UiHit::Row(index) => self.activate_dialog_row(index),
+            _ => {}
+        }
+    }
+
+    fn dispatch_dialog_action(&mut self, action: Action) {
+        match (&self.mode, action) {
+            (Mode::Prompt(_), Action::Save | Action::Open) => {
+                if let Mode::Prompt(state) = std::mem::replace(&mut self.mode, Mode::Normal) {
+                    match self.submit_prompt(&state) {
+                        Ok(_) => {}
+                        Err(err) => {
+                            let mut state = state;
+                            state.error = Some(err.to_string());
+                            self.mode = Mode::Prompt(state);
+                        }
+                    }
+                }
+            }
+            (Mode::Description(_), Action::Save) => {
+                if let Mode::Description(state) = std::mem::replace(&mut self.mode, Mode::Normal) {
+                    self.save_description(&state);
+                }
+            }
+            (Mode::Export(_), Action::Export) => {
+                if let Mode::Export(mut state) = std::mem::replace(&mut self.mode, Mode::Normal) {
+                    if self.request_export(&mut state) {
+                        self.mode = Mode::Export(state);
+                    }
+                }
+            }
+            (Mode::Settings(_), Action::Save) => {
+                if let Mode::Settings(mut state) = std::mem::replace(&mut self.mode, Mode::Normal) {
+                    if !self.save_settings(&mut state) {
+                        self.mode = Mode::Settings(state);
+                    }
+                }
+            }
+            (Mode::Help(_), Action::Escape) => self.mode = Mode::Normal,
+            (_, Action::Escape) => {
+                let current = std::mem::replace(&mut self.mode, Mode::Normal);
+                drop(current);
+            }
+            _ => {}
+        }
+    }
+
+    fn activate_dialog_button(&mut self, confirm: bool) {
+        match std::mem::replace(&mut self.mode, Mode::Normal) {
+            Mode::Confirm(mut state) => {
+                if confirm {
+                    state.yes = true;
+                    self.confirm(&state);
+                } else {
+                    self.cancel_confirm();
+                }
+            }
+            Mode::Prompt(state) => {
+                if confirm {
+                    if let Err(err) = self.submit_prompt(&state) {
+                        let mut state = state;
+                        state.error = Some(err.to_string());
+                        self.mode = Mode::Prompt(state);
+                    }
+                } else {
+                    self.cancel_prompt(&state);
+                }
+            }
+            Mode::Description(state) => {
+                if confirm {
+                    self.save_description(&state);
+                } else if state.changed() && !state.discard_armed {
+                    let mut state = state;
+                    state.discard_armed = true;
+                    self.warn("Unsaved notes: Ctrl+S saves, Cancel again discards.");
+                    self.mode = Mode::Description(state);
+                }
+            }
+            Mode::Export(mut state) => {
+                if confirm {
+                    if self.request_export(&mut state) {
+                        self.mode = Mode::Export(state);
+                    }
+                } else {
+                    self.mode = Mode::Normal;
+                }
+            }
+            Mode::ColorPicker(state) => {
+                if confirm {
+                    if !self.apply_color(&state) {
+                        self.mode = Mode::ColorPicker(state);
+                    }
+                } else {
+                    self.mode = Mode::Normal;
+                }
+            }
+            Mode::Settings(mut state) => {
+                if confirm {
+                    if !self.save_settings(&mut state) {
+                        self.mode = Mode::Settings(state);
+                    }
+                } else {
+                    self.mode = Mode::Normal;
+                }
+            }
+            Mode::ThemePicker(state) => {
+                if confirm {
+                    if let Some(name) = state.current_name().map(str::to_string) {
+                        self.apply_theme_name(&name);
+                        if let Some(editor) = self.editor.as_mut() {
+                            editor.map.theme = Some(name.clone());
+                            editor.mark_changed();
+                        }
+                        self.info(format!("Theme: {}", Theme::display_name(&name)));
+                    }
+                } else {
+                    self.mode = Mode::Normal;
+                }
+            }
+            other => self.mode = other,
+        }
+    }
+
+    fn activate_dialog_row(&mut self, index: usize) {
+        match std::mem::replace(&mut self.mode, Mode::Normal) {
+            Mode::ThemePicker(mut state) => {
+                if let Some(name) = state.names.get(index).cloned() {
+                    state.index = index;
+                    self.apply_theme_name(&name);
+                    if let Some(editor) = self.editor.as_mut() {
+                        editor.map.theme = Some(name.clone());
+                        editor.mark_changed();
+                    }
+                    self.info(format!("Theme: {}", Theme::display_name(&name)));
+                } else {
+                    self.mode = Mode::ThemePicker(state);
+                }
+            }
+            Mode::ColorPicker(mut state) => {
+                if !self.handle_color_mouse_row(&mut state, index) {
+                    self.mode = Mode::ColorPicker(state);
+                }
+            }
+            Mode::Settings(mut state) => {
+                let field = SettingField::ALL.get(index).copied();
+                match field {
+                    Some(SettingField::Save) => {
+                        if !self.save_settings(&mut state) {
+                            self.mode = Mode::Settings(state);
+                        }
+                    }
+                    Some(SettingField::Cancel) => {}
+                    Some(field) => {
+                        state.field = field;
+                        adjust_setting(&mut state.config, field, 1);
+                        self.mode = Mode::Settings(state);
+                    }
+                    None => self.mode = Mode::Settings(state),
+                }
+            }
+            Mode::Help(mut state) => {
+                state.selected = index;
+                state.focus = HelpFocus::List;
+                self.mode = Mode::Help(state);
+            }
+            Mode::Export(mut state) => {
+                let fields = [
+                    ExportField::Format,
+                    ExportField::Path,
+                    ExportField::Scope,
+                    ExportField::ExpandAll,
+                    ExportField::Descriptions,
+                    ExportField::Title,
+                    ExportField::Dates,
+                    ExportField::FoldIndicators,
+                    ExportField::Background,
+                    ExportField::Theme,
+                    ExportField::Connections,
+                ];
+                if let Some(field) = fields.get(index).copied() {
+                    state.field = field;
+                    if field != ExportField::Path {
+                        self.cycle_export_field(&mut state, field, 1);
+                    }
+                }
+                self.mode = Mode::Export(state);
+            }
+            Mode::Prompt(state) => self.mode = Mode::Prompt(state),
+            Mode::Description(state) => self.mode = Mode::Description(state),
+            Mode::Confirm(state) => self.mode = Mode::Confirm(state),
+            Mode::ContextMenu(state) => self.mode = Mode::ContextMenu(state),
+            Mode::MoveMove(state) => self.mode = Mode::MoveMove(state),
+            Mode::Normal => {}
+        }
+    }
+
+    fn handle_context_mouse(&mut self, event: MouseEvent) -> bool {
+        match event.kind {
+            MouseEventKind::ScrollUp => {
+                if let Mode::ContextMenu(mut state) =
+                    std::mem::replace(&mut self.mode, Mode::Normal)
+                {
+                    self.context_move(&mut state, -1);
+                    self.mode = Mode::ContextMenu(state);
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                if let Mode::ContextMenu(mut state) =
+                    std::mem::replace(&mut self.mode, Mode::Normal)
+                {
+                    self.context_move(&mut state, 1);
+                    self.mode = Mode::ContextMenu(state);
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                let hit = crate::ui::widgets::hit_at(&self.ui_hits, event.column, event.row);
+                if let Some(UiHit::Row(index)) = hit {
+                    if let Mode::ContextMenu(mut state) =
+                        std::mem::replace(&mut self.mode, Mode::Normal)
+                    {
+                        state.selected = index;
+                        if let Some(item) = state.items.get(index) {
+                            if item.enabled {
+                                let action = item.action;
+                                self.dispatch(action);
+                            }
+                        }
+                    }
+                } else if hit.is_none() {
+                    self.mode = Mode::Normal;
+                }
+            }
+            MouseEventKind::Down(MouseButton::Right)
+            | MouseEventKind::Down(MouseButton::Middle) => {
+                self.mode = Mode::Normal;
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn handle_move_mouse(&mut self, event: MouseEvent) -> bool {
+        if let MouseEventKind::Down(MouseButton::Left) = event.kind {
+            if let Some(hit) = crate::ui::widgets::hit_at(&self.ui_hits, event.column, event.row) {
+                match hit {
+                    UiHit::Node(id, _) => {
+                        if let Mode::MoveMove(state) = &mut self.mode {
+                            state.destination = id;
+                        }
+                    }
+                    UiHit::Button(Button::Confirm) => {
+                        if let Mode::MoveMove(state) = self.mode {
+                            self.finish_move(state);
+                            self.mode = Mode::Normal;
+                        }
+                    }
+                    UiHit::Button(Button::Cancel) => self.mode = Mode::Normal,
+                    _ => {}
+                }
+            }
+        }
+        true
+    }
+
+    fn handle_normal_mouse(&mut self, event: MouseEvent) -> bool {
+        match self.screen {
+            Screen::Home => self.handle_home_mouse(event),
+            Screen::Editor => self.handle_editor_mouse(event),
+        }
+    }
+
+    fn handle_home_mouse(&mut self, event: MouseEvent) -> bool {
+        match event.kind {
+            MouseEventKind::ScrollUp => self.home.move_selection(-1),
+            MouseEventKind::ScrollDown => self.home.move_selection(1),
+            MouseEventKind::Down(MouseButton::Left) => {
+                let hit = crate::ui::widgets::hit_at(&self.ui_hits, event.column, event.row);
+                let double = self.click.register(&event);
+                if let Some(hit) = hit {
+                    match hit {
+                        UiHit::HomeRow(index) => {
+                            self.home.selected = index;
+                            if double {
+                                self.open_selected_home_entry();
+                            }
+                        }
+                        UiHit::Action(action) => self.dispatch(action),
+                        _ => {}
+                    }
+                }
+            }
+            MouseEventKind::Down(MouseButton::Right) => {
+                if let Some(UiHit::HomeRow(index)) =
+                    crate::ui::widgets::hit_at(&self.ui_hits, event.column, event.row)
+                {
+                    self.home.selected = index;
+                    self.open_context_menu(ContextTarget::Home, (event.column, event.row));
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn handle_editor_mouse(&mut self, event: MouseEvent) -> bool {
+        match event.kind {
+            MouseEventKind::ScrollUp
+            | MouseEventKind::ScrollDown
+            | MouseEventKind::ScrollLeft
+            | MouseEventKind::ScrollRight => {
+                self.handle_canvas_scroll(event);
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                let hit = crate::ui::widgets::hit_at(&self.ui_hits, event.column, event.row);
+                if let Some(UiHit::Action(action)) = hit {
+                    self.dispatch(action);
+                    return true;
+                }
+                if let Some(UiHit::Button(Button::Confirm)) = hit {
+                    return true;
+                }
+                if hit == Some(UiHit::Minimap) {
+                    self.center_from_minimap(event.column, event.row);
+                    return true;
+                }
+                if hit == Some(UiHit::DescriptionPanel) {
+                    return true;
+                }
+                let double = self.click.register(&event);
+                match hit {
+                    Some(UiHit::Node(id, indicator)) => {
+                        if let Some(editor) = self.editor.as_mut() {
+                            editor.selected = id;
+                            editor.description_scroll = 0;
+                        }
+                        match indicator {
+                            Some(NodeIndicator::Fold) => {
+                                self.click.reset();
+                                self.toggle_selected_fold();
+                            }
+                            Some(NodeIndicator::Description) => {
+                                self.click.reset();
+                                self.edit_selected_description();
+                            }
+                            Some(NodeIndicator::Color) => {
+                                self.click.reset();
+                                self.open_node_color_picker(false);
+                            }
+                            None => {
+                                if double {
+                                    self.edit_selected_title();
+                                } else {
+                                    self.node_drag = Some(NodeDragState {
+                                        node: id,
+                                        active: false,
+                                        target: None,
+                                    });
+                                }
+                            }
+                        }
+                        self.sync_editor_layout();
+                    }
+                    Some(UiHit::Canvas) | None => {
+                        if let Some(editor) = self.editor.as_ref() {
+                            self.pan_drag = Some(PanDragState {
+                                start: (event.column, event.row),
+                                viewport: (editor.viewport.x, editor.viewport.y),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(mut drag) = self.node_drag {
+                    drag.active = true;
+                    let hit = crate::ui::widgets::hit_at(&self.ui_hits, event.column, event.row);
+                    drag.target = match hit {
+                        Some(UiHit::Node(id, _)) => Some(id),
+                        _ => None,
+                    };
+                    self.node_drag = Some(drag);
+                } else if let Some(pan) = self.pan_drag {
+                    if let Some(editor) = self.editor.as_mut() {
+                        let dx = i32::from(event.column) - i32::from(pan.start.0);
+                        let dy = i32::from(event.row) - i32::from(pan.start.1);
+                        editor.viewport.x = pan.viewport.0 - dx;
+                        editor.viewport.y = pan.viewport.1 - dy;
+                        editor
+                            .viewport
+                            .clamp_to_bounds(&editor.layout.bounds, PAN_STEP);
+                    }
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if let Some(drag) = self.node_drag.take() {
+                    if drag.active {
+                        if let Some(target) = drag.target {
+                            self.drop_node(drag.node, target);
+                        }
+                    }
+                }
+                self.pan_drag = None;
+            }
+            MouseEventKind::Down(MouseButton::Right) => {
+                if let Some(hit) =
+                    crate::ui::widgets::hit_at(&self.ui_hits, event.column, event.row)
+                {
+                    if let UiHit::Node(id, _) = hit {
+                        if let Some(editor) = self.editor.as_mut() {
+                            editor.selected = id;
+                        }
+                        self.sync_editor_layout();
+                        self.open_context_menu(ContextTarget::Node(id), (event.column, event.row));
+                    } else if hit == UiHit::Canvas {
+                        self.open_context_menu(ContextTarget::Canvas, (event.column, event.row));
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn handle_canvas_scroll(&mut self, event: MouseEvent) {
+        if event.modifiers.contains(KeyModifiers::CONTROL) {
+            let Some(editor) = self.editor.as_mut() else {
+                return;
+            };
+            editor.detail = match event.kind {
+                MouseEventKind::ScrollUp => editor.detail.increase(),
+                MouseEventKind::ScrollDown => editor.detail.decrease(),
+                _ => editor.detail,
+            };
+            editor.layout_dirty = true;
+            self.sync_editor_layout();
+            return;
+        }
+        let horizontal = event.modifiers.contains(KeyModifiers::SHIFT)
+            || matches!(
+                event.kind,
+                MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight
+            );
+        let (dx, dy) = crate::input::mouse::scroll_delta(&event, horizontal, 3);
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        editor.viewport.pan(dx, dy);
+        editor
+            .viewport
+            .clamp_to_bounds(&editor.layout.bounds, PAN_STEP);
+    }
+
+    fn center_from_minimap(&mut self, x: u16, y: u16) {
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        let area = editor.minimap_area;
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let bounds = editor.layout.bounds;
+        let fx = f32::from(x.saturating_sub(area.x)) / f32::from(area.width.max(1));
+        let fy = f32::from(y.saturating_sub(area.y)) / f32::from(area.height.max(1));
+        let cx = bounds.x as f32 + fx * bounds.w as f32;
+        let cy = bounds.y as f32 + fy * bounds.h as f32;
+        editor.viewport.x = cx as i32 - i32::from(editor.viewport.width) / 2;
+        editor.viewport.y = cy as i32 - i32::from(editor.viewport.height) / 2;
+        editor
+            .viewport
+            .clamp_to_bounds(&editor.layout.bounds, PAN_STEP);
+    }
+
+    fn drop_node(&mut self, node: Uuid, target: Uuid) {
+        if node == target {
+            return;
+        }
+        let result = {
+            let Some(editor) = self.editor.as_ref() else {
+                return;
+            };
+            if editor.map.is_descendant_of(target, node) {
+                self.error("Cannot move a node into one of its descendants");
+                return;
+            }
+            let index = editor
+                .map
+                .children(target)
+                .map(|children| children.len())
+                .unwrap_or(0);
+            move_node(&editor.map, node, target, index)
+        };
+        match result {
+            Ok(command) => {
+                if self.execute_editor("drag and drop move", vec![command], Some(node)) {
+                    self.sync_editor_layout();
+                    self.info("Subtree moved");
+                }
+            }
+            Err(err) => self.error(err.to_string()),
+        }
+    }
+}
+
+fn created_id(command: &EditCommand) -> Option<Uuid> {
+    App::created_id_command(command)
+}
+
+/// Shared text input handling used by prompts, notes and the help search.
+fn edit_text_input(
+    input: &mut TextArea,
+    key: KeyEvent,
+    width: usize,
+    height: usize,
+    clipboard: &mut String,
+) -> bool {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    match key.code {
+        KeyCode::Char('a') | KeyCode::Char('A') if ctrl => input.select_all(),
+        KeyCode::Char('c') | KeyCode::Char('C') if ctrl => {
+            if let Some(selected) = input.copy() {
+                *clipboard = selected;
+            }
+        }
+        KeyCode::Char('x') | KeyCode::Char('X') if ctrl => {
+            if let Some(cut) = input.cut() {
+                *clipboard = cut;
+            }
+        }
+        KeyCode::Char('v') | KeyCode::Char('V') if ctrl => {
+            if !clipboard.is_empty() {
+                let text = clipboard.clone();
+                input.insert_str(&text);
+            }
+        }
+        KeyCode::Char('u') | KeyCode::Char('U') if ctrl => input.set_text(""),
+        KeyCode::Backspace if ctrl || alt => input.delete_word_left(),
+        KeyCode::Delete if ctrl || alt => input.delete_word_right(),
+        KeyCode::Backspace => input.backspace(),
+        KeyCode::Delete => input.delete(),
+        KeyCode::Left => input.move_left(shift, ctrl || alt),
+        KeyCode::Right => input.move_right(shift, ctrl || alt),
+        KeyCode::Up => {
+            if input.multiline {
+                input.move_vertical(-1, shift, width);
+            }
+        }
+        KeyCode::Down => {
+            if input.multiline {
+                input.move_vertical(1, shift, width);
+            }
+        }
+        KeyCode::Home => input.move_home(shift, ctrl),
+        KeyCode::End => input.move_end(shift, ctrl),
+        KeyCode::PageUp => {
+            if input.multiline {
+                input.page_vertical(-1, shift, width, height.max(1));
+            }
+        }
+        KeyCode::PageDown => {
+            if input.multiline {
+                input.page_vertical(1, shift, width, height.max(1));
+            }
+        }
+        KeyCode::Enter => {
+            if input.multiline {
+                input.newline();
+            } else {
+                return false;
+            }
+        }
+        KeyCode::Char(ch) if !ctrl && !alt => input.insert_char(ch),
+        KeyCode::Tab if input.multiline => input.insert_char('\t'),
+        _ => return false,
+    }
+    input.ensure_cursor_visible(width, height);
+    true
+}
+
+fn adjust_setting(config: &mut Config, field: SettingField, direction: i32) {
+    let increase = direction > 0;
+    match field {
+        SettingField::Theme => {
+            let names = Theme::all_names();
+            let index = names
+                .iter()
+                .position(|name| name.eq_ignore_ascii_case(&config.theme))
+                .unwrap_or(0);
+            let next = if increase {
+                (index + 1) % names.len()
+            } else {
+                (index + names.len() - 1) % names.len()
+            };
+            config.theme = names[next].to_string();
+        }
+        SettingField::Layout => {
+            config.layout = if increase {
+                config.layout.next()
+            } else {
+                config.layout.next().next().next()
+            };
+        }
+        SettingField::Mouse => config.mouse = !config.mouse,
+        SettingField::Autosave => config.autosave = !config.autosave,
+        SettingField::AutosaveDelay => {
+            let step = if increase { 200 } else { -200 };
+            config.autosave_delay_ms =
+                (config.autosave_delay_ms as i64 + step).clamp(200, 60_000) as u64;
+        }
+        SettingField::BackupRetention => {
+            let step = if increase { 1 } else { -1 };
+            config.backup_retention =
+                (config.backup_retention as i64 + step).clamp(0, 500) as usize;
+        }
+        SettingField::HistoryLimit => {
+            let step = if increase { 10 } else { -10 };
+            config.history_limit = (config.history_limit as i64 + step).clamp(10, 10_000) as usize;
+        }
+        SettingField::HorizontalGap => {
+            let step = if increase { 1 } else { -1 };
+            config.horizontal_gap = (config.horizontal_gap as i64 + step).clamp(2, 24) as u32;
+        }
+        SettingField::VerticalGap => {
+            let step = if increase { 1 } else { -1 };
+            config.vertical_gap = (config.vertical_gap as i64 + step).clamp(0, 8) as u32;
+        }
+        SettingField::NodeWidth => {
+            let step = if increase { 2 } else { -2 };
+            config.node_max_width = (config.node_max_width as i64 + step).clamp(16, 80) as u32;
+        }
+        SettingField::Minimap => config.show_minimap = !config.show_minimap,
+        SettingField::NotesPanel => config.description_panel = !config.description_panel,
+        SettingField::ColorMode => {
+            config.color_mode = if increase {
+                config.color_mode.next()
+            } else {
+                config.color_mode.next().next().next()
+            };
+        }
+        SettingField::Save | SettingField::Cancel => {}
+    }
+}
+
+/// Resolve the configured theme for the CLI export path.
+pub fn configured_theme(config: &Config) -> Theme {
+    Theme::resolve(&config.theme, config.custom_theme.as_ref()).0
+}
+
+/// Human-readable export settings used by the help screen.
+pub fn export_option_summary(settings: &ExportSettings) -> String {
+    format!(
+        "{} · {} · {} · {}",
+        settings.scope.label(),
+        if settings.expand_all {
+            "expanded"
+        } else {
+            "current folding"
+        },
+        settings.background.label(),
+        settings.connections.label()
+    )
+}
+
+impl std::fmt::Debug for App {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("App")
+            .field("screen", &self.screen)
+            .field("mode", &self.mode)
+            .field("maps", &self.home.entries.len())
+            .field("has_editor", &self.editor.is_some())
+            .finish()
+    }
+}
+
+// Keep all exported option names in one place for the UI.
+pub const EXPORT_OPTION_LABELS: &[(&str, &str)] = &[
+    ("scope", "Entire / visible / subtree"),
+    ("expand_all", "Expand folded branches"),
+    ("descriptions", "Include node notes"),
+    ("title", "Include map title"),
+    ("dates", "Include created/modified dates"),
+    ("fold", "Include fold indicators"),
+    ("background", "Solid or transparent"),
+    ("theme", "Current / light / dark"),
+    ("connections", "Curved / orthogonal / straight"),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Paths;
+    use tempfile::TempDir;
+
+    fn test_app() -> (App, TempDir) {
+        let dir = TempDir::new().unwrap();
+        let paths = Paths::for_data_dir(dir.path().to_path_buf());
+        paths.ensure_dirs().unwrap();
+        let store = Store::new(paths.clone(), 3);
+        let app = App::new(paths, Config::default(), store, Vec::new()).unwrap();
+        (app, dir)
+    }
+
+    #[test]
+    fn home_state_filters_and_sorts() {
+        let mut home = HomeState::default();
+        let mut map = MindMap::new("Zebra");
+        let first = MapSummary::from_map(&map, PathBuf::new());
+        map.name = "Alpha".into();
+        let second = MapSummary::from_map(&map, PathBuf::new());
+        home.entries = vec![MapEntry::Valid(first), MapEntry::Valid(second)];
+        home.query = "alp".into();
+        home.rebuild();
+        assert_eq!(home.visible_entries().count(), 1);
+        assert_eq!(home.selected_entry().unwrap().display_name(), "Alpha");
+    }
+
+    #[test]
+    fn actions_route_from_key_sequences() {
+        let (mut app, _dir) = test_app();
+        app.dispatch(Action::NewMap);
+        assert!(matches!(app.mode, Mode::Prompt(_)));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn creates_map_and_opens_editor() {
+        let (mut app, _dir) = test_app();
+        app.dispatch(Action::NewMap);
+        for ch in "Test map".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.screen, Screen::Editor);
+        assert!(app.editor.is_some());
+        assert_eq!(app.editor.as_ref().unwrap().map.name, "Test map");
+    }
+
+    #[test]
+    fn detail_levels_cycle() {
+        assert_eq!(DetailLevel::Normal.increase(), DetailLevel::Detailed);
+        assert_eq!(DetailLevel::Normal.decrease(), DetailLevel::Compact);
+        assert_eq!(DetailLevel::Compact.decrease(), DetailLevel::Compact);
+    }
+
+    #[test]
+    fn export_field_cycles() {
+        let mut field = ExportField::Format;
+        for _ in 0..ExportField::ALL.len() {
+            field = field.next();
+        }
+        assert_eq!(field, ExportField::Format);
+        assert_eq!(ExportField::Format.previous(), ExportField::Cancel);
+    }
+}
