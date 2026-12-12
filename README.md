@@ -11,25 +11,8 @@ Everything is local and offline. Maps are stored as individual JSON files under
 the XDG data directory with atomic writes, automatic backups, and corruption
 recovery.
 
-```
-                              ┌────────────────┐
-                              │ Authentication │
-                              └───────┬────────┘
-                                      │
-                  ┌──────────┐   ┌────┴─────┐
-                  │ Frontend │   │ Backend  │
-                  └────┬─────┘   └────┬─────┘
-                       │              │
-                       └──────┬───────┘
-                              │
-                       ╔══════╧══════╗
-                       ║ My Project  ║
-                       ╚══════╤══════╝
-                              │
-                       ┌──────┴──────┐
-                       │  Database   │
-                       └─────────────┘
-```
+![tmind's terminal editor with two marked nodes and a white arrow beside the focused title](docs/editor.png)
+
 
 ## Highlights
 
@@ -62,23 +45,32 @@ recovery.
 
 ### Requirements
 
-- Rust 1.75 or newer (edition 2021).
+- Rust 1.89 or newer to build the locked dependencies. The release was tested with Rust 1.91.1.
 - Linux (Ubuntu is the primary target); any terminal supported by crossterm
   should work. A Unicode font and a terminal with box-drawing glyphs are
   recommended.
+
+### Run the packaged Linux build
+
+The release ZIP includes a static executable for x86-64 Linux. From the
+extracted `tmind` directory, launch it with:
+
+```bash
+./bin/tmind
+```
 
 ### Build from source
 
 ```bash
 cd tmind
-cargo build --release
+cargo build --release --locked
 ./target/release/tmind
 ```
 
 To install into your Cargo bin directory:
 
 ```bash
-cargo install --path .
+cargo install --locked --path .
 tmind
 ```
 
@@ -179,8 +171,10 @@ passed.
 | `p` | Paste subtree |
 | `m` | Move node (pick a destination) |
 | `Shift+↑` / `Shift+↓` | Reorder sibling |
-| `c` | Node color picker |
-| `Shift+C` | Branch color picker |
+| `v` | Mark or unmark the focused node |
+| `Esc` | Clear marks in the editor |
+| `c` | Color marked nodes, or the focused node when no marks are set |
+| `Shift+C` | Color the marked branches and their descendants |
 | `Space` | Fold/unfold |
 | `z c` / `z o` | Fold/unfold subtree recursively |
 | `z M` / `z R` | Fold/unfold all |
@@ -218,7 +212,8 @@ Mouse capture is enabled by default and can be disabled with `--no-mouse` or
 | Double-click map row | Open |
 | Right-click map row | Context menu |
 | Scroll on home | Move selection |
-| Click node | Select |
+| Click node | Focus it. Clicking an unmarked node starts a fresh selection. |
+| `Ctrl`+click node | Add or remove a mark. The first Ctrl-click also keeps the previously focused node. |
 | Double-click node | Edit title |
 | Right-click node | Context menu |
 | Click fold indicator | Fold/unfold |
@@ -235,6 +230,28 @@ Mouse capture is enabled by default and can be disabled with `--no-mouse` or
 Context menus are fully keyboard-navigable: arrows move, `Enter` activates,
 `Esc` closes. Dialogs use `Tab`/`Shift+Tab` for focus, arrows to change values,
 `Space` to toggle, `Enter` to confirm, and `Esc` to cancel.
+
+## Focus and multi-node coloring
+
+The **▶** beside a title identifies the node receiving keyboard input. Its
+arrow and focus border are white on dark themes and black on light themes.
+A contrasting backing keeps the arrow visible even on a matching node fill.
+Focus colors are reserved by the editor. Your chosen border appears again
+when focus moves away.
+
+1. Focus a node and press `v` to mark it. A **✓** appears on its top edge.
+2. Navigate with the arrows or `hjkl` and press `v` on more nodes. You can also
+   Ctrl-click nodes, or choose **Mark / unmark node** in the context menu.
+3. Press `c`, choose **Text**, **Fill**, **Border**, or **Line**, then pick a
+   color. The dialog shows how many nodes you are editing. Use `Shift+C` to
+   include their descendants. Overlapping branches are recolored once.
+4. Press `u` to undo the whole color change, or `Ctrl+R` to redo it. Press
+   `Esc` in the editor to clear the marks.
+
+Moving keyboard focus leaves the marks in place. Editing, moving, and deleting
+still act on the focused node. Marks belong to the current editor session,
+survive folding, and disappear when their nodes are deleted or the map closes.
+Exported diagrams contain the saved node styles.
 
 ## Notes and descriptions
 
@@ -387,8 +404,7 @@ renderers.
 The project includes unit and integration tests for tree integrity, cycle and
 reparenting guards, folding states, search, undo/redo, persistence and
 corruption recovery, imports/exports, SVG validity/escaping, Unicode layout,
-mouse hit-testing, and CLI/TUI behavior. Current measured coverage with
-`cargo llvm-cov --all-features` is above 90% of lines and regions.
+mouse hit-testing, and CLI/TUI behavior. The release gate requires at least 90% line and region coverage. Focus tests exercise all seven built-in themes and three color capabilities. Selection tests cover keyboard and mouse marking, overlapping branches, deletion, and grouped undo/redo.
 
 Required checks:
 
@@ -397,6 +413,14 @@ cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-features
 cargo build --release
+```
+
+Run the coverage gate with the LLVM tools component and `cargo-llvm-cov` installed.
+
+```bash
+rustup component add llvm-tools-preview
+cargo install cargo-llvm-cov --locked
+cargo llvm-cov --locked --all-features --fail-under-lines 90 --fail-under-regions 90
 ```
 
 ## Known limitations
@@ -409,3 +433,9 @@ cargo build --release
   emphasis, and fenced code blocks, but not full CommonMark.
 - Mermaid, DOT, and plain text exports are one-way and omit some styling.
 - Deeply nested imports are intentionally rejected beyond a safety limit.
+
+
+## License
+
+tmind is licensed under the GNU General Public License, version 3 only
+(`GPL-3.0-only`). See [LICENCE](LICENCE) for the full text.
