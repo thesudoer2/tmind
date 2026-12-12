@@ -239,8 +239,8 @@ impl Columns {
         let marker = 2;
         let description = 2;
         let nodes = if width >= 70 { 8 } else { 0 };
-        let updated = if width >= 52 { 16 } else { 0 };
-        let created = if width >= 100 { 16 } else { 0 };
+        let updated = if width >= 52 { 17 } else { 0 };
+        let created = if width >= 100 { 17 } else { 0 };
         let fixed = marker + description + nodes + updated + created;
         let name = width.saturating_sub(fixed + 3).max(12);
         Self {

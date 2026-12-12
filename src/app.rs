@@ -1244,6 +1244,7 @@ impl App {
             Action::Search => {
                 let mut prompt =
                     PromptState::single(PromptKind::HomeSearch, self.home.query.clone(), false);
+                prompt.input.select_all();
                 prompt.original_query = self.home.query.clone();
                 self.mode = Mode::Prompt(prompt);
             }
@@ -1321,6 +1322,7 @@ impl App {
                     .map(|editor| editor.search_query.clone())
                     .unwrap_or_default();
                 let mut prompt = PromptState::single(PromptKind::EditorSearch, query, false);
+                prompt.input.select_all();
                 prompt.original_query = self
                     .editor
                     .as_ref()

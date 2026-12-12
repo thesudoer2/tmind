@@ -822,11 +822,12 @@ fn export(
                     theme.surface
                 }),
         );
+        let value_x = row.x + 17;
         if *field == ExportField::Path {
             let path_area = Rect {
-                x: row.x + 15,
+                x: value_x,
                 y: row.y,
-                width: row.width.saturating_sub(15),
+                width: row.width.saturating_sub(17),
                 height: 1,
             };
             if path_area.width > 4 {
@@ -838,9 +839,9 @@ fn export(
             put_text(
                 frame.buffer_mut(),
                 row,
-                row.x + 15,
+                value_x,
                 row.y,
-                &truncate_to_width(&value, row.width.saturating_sub(15) as usize, true),
+                &truncate_to_width(&value, row.width.saturating_sub(17) as usize, true),
                 Style::default()
                     .fg(if focused {
                         theme.foreground
@@ -1162,6 +1163,15 @@ fn settings(
     None
 }
 
+fn plural(value: impl std::fmt::Display, noun: &str) -> String {
+    let value = value.to_string();
+    if value == "1" {
+        format!("{value} {noun}")
+    } else {
+        format!("{value} {noun}s")
+    }
+}
+
 fn setting_value(state: &SettingsState, field: SettingField) -> String {
     let config = &state.config;
     match field {
@@ -1170,11 +1180,11 @@ fn setting_value(state: &SettingsState, field: SettingField) -> String {
         SettingField::Mouse => yes_no(config.mouse),
         SettingField::Autosave => yes_no(config.autosave),
         SettingField::AutosaveDelay => format!("{} ms", config.autosave_delay_ms),
-        SettingField::BackupRetention => format!("{} backups", config.backup_retention),
-        SettingField::HistoryLimit => format!("{} steps", config.history_limit),
-        SettingField::HorizontalGap => format!("{} cells", config.horizontal_gap),
-        SettingField::VerticalGap => format!("{} cells", config.vertical_gap),
-        SettingField::NodeWidth => format!("{} cells", config.node_max_width),
+        SettingField::BackupRetention => plural(config.backup_retention, "backup"),
+        SettingField::HistoryLimit => plural(config.history_limit, "step"),
+        SettingField::HorizontalGap => plural(config.horizontal_gap, "cell"),
+        SettingField::VerticalGap => plural(config.vertical_gap, "cell"),
+        SettingField::NodeWidth => plural(config.node_max_width, "cell"),
         SettingField::Minimap => yes_no(config.show_minimap),
         SettingField::NotesPanel => yes_no(config.description_panel),
         SettingField::ColorMode => config.color_mode.label().to_string(),
