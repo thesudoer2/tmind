@@ -223,6 +223,9 @@ impl Theme {
                 if let Err(messages) = theme.apply_overrides(custom) {
                     warnings.extend(messages);
                 }
+                if custom.background.is_some() {
+                    theme.dark = theme.background.luminance() < 150;
+                }
                 theme.name = "Custom".into();
             } else {
                 warnings.push("theme is set to custom but [custom_theme] is missing".into());
@@ -601,6 +604,18 @@ impl UiTheme {
                 .map(|color| to_tui(*color, capability))
                 .collect(),
             rgb: theme,
+        }
+    }
+
+    /// Reserved focus ink bypasses all configurable node and palette colors.
+    pub fn focus_colors(&self) -> (Color, Color) {
+        let light = !self.dark;
+        let black = self.rgb(Rgb::new(0, 0, 0));
+        let white = self.rgb(Rgb::new(255, 255, 255));
+        if light {
+            (black, white)
+        } else {
+            (white, black)
         }
     }
 

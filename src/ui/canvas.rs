@@ -188,17 +188,13 @@ fn node_palette(
             }
         });
     let explicit_border = source.style.border.map(|color| theme.node_color(color));
-    let border = explicit_border.unwrap_or({
-        if selected {
-            theme.selection
-        } else if has_hit {
-            theme.warning
-        } else if is_root {
-            theme.root
-        } else {
-            branch_color
-        }
-    });
+    let border = if selected {
+        theme.focus_colors().0
+    } else if has_hit {
+        theme.warning
+    } else {
+        explicit_border.unwrap_or(if is_root { theme.root } else { branch_color })
+    };
     let fill = source
         .style
         .background
@@ -268,7 +264,9 @@ fn draw_node(
     let (tl, tr, bl, br, hz, vt) = box_chars(node.depth == 0);
     let mut border_style = Style::default().fg(palette.border).bg(palette.fill);
     if selected {
-        border_style = border_style.add_modifier(Modifier::BOLD);
+        border_style = border_style
+            .bg(theme.focus_colors().1)
+            .add_modifier(Modifier::BOLD);
     }
     let mut set = |x: i32, y: i32, ch: char| {
         if x >= left && x < right && y >= top && y < bottom {
@@ -304,6 +302,21 @@ fn draw_node(
     }
     if bottom - 1 == screen_y + h - 1 && right - 1 == screen_x + w - 1 {
         set(right - 1, bottom - 1, br);
+    }
+
+    // The title gutter is part of every box, so moving focus never shifts layout.
+    if selected {
+        let x = screen_x + 1;
+        let y = screen_y + 1;
+        if x >= left && x < right && y >= top && y < bottom {
+            let (ink, background) = theme.focus_colors();
+            buf[(x as u16, y as u16)].set_symbol("▶").set_style(
+                Style::default()
+                    .fg(ink)
+                    .bg(background)
+                    .add_modifier(Modifier::BOLD),
+            );
+        }
     }
 
     let inner_left = screen_x + 2;
@@ -546,7 +559,11 @@ fn draw_minimap(
         let selected = *id == editor.selected;
         let color = node_color_for(theme, &editor.map, *id, None);
         let style = Style::default()
-            .fg(if selected { theme.selection } else { color })
+            .fg(if selected {
+                theme.focus_colors().0
+            } else {
+                color
+            })
             .add_modifier(if selected {
                 Modifier::BOLD
             } else {
@@ -786,6 +803,74 @@ mod tests {
         assert!(measured.width <= config.node_max_width.max(12));
         assert!(!measured.title_lines.is_empty());
         assert_eq!(measured.height as usize, measured.title_lines.len() + 3);
+    }
+
+    #[test]
+    fn focus_ink_survives_custom_borders_fills_and_theme_overrides() {
+        use crate::domain::Rgb;
+        use crate::themes::{ColorCapability, Theme};
+        let mut map = MindMap::new("Root");
+        let id = map.add_child_direct(map.root_id, "Test").unwrap();
+        let style = &mut map.nodes.get_mut(&id).unwrap().style;
+        style.border = Some(NodeColor::Rgb { r: 255, g: 0, b: 0 });
+        style.background = Some(NodeColor::Rgb {
+            r: 255,
+            g: 255,
+            b: 255,
+        });
+        let sizer =
+            TerminalSizer::from_config(&crate::config::Config::default(), DetailLevel::Normal);
+        let layout = crate::layout::compute_layout(&map, map.layout, &sizer);
+        let node = layout.get(id).unwrap();
+        let area = Rect::new(0, 0, 50, 12);
+        let viewport = Viewport {
+            x: node.rect.x,
+            y: node.rect.y,
+            width: 50,
+            height: 12,
+        };
+        for name in [
+            "light",
+            "dark",
+            "nord",
+            "gruvbox",
+            "catppuccin",
+            "dracula",
+            "terminal",
+        ] {
+            for mode in [
+                ColorCapability::TrueColor,
+                ColorCapability::Ansi256,
+                ColorCapability::Ansi16,
+            ] {
+                let mut theme = Theme::builtin(name).unwrap();
+                theme.selection = Rgb::new(120, 1, 39);
+                let theme = UiTheme::new(theme, mode);
+                let expected = theme.rgb(if name == "light" {
+                    Rgb::new(0, 0, 0)
+                } else {
+                    Rgb::new(255, 255, 255)
+                });
+                let mut buf = Buffer::empty(area);
+                let active = node_palette(&map, &theme, node, true, true);
+                draw_node(&mut buf, area, &viewport, &theme, node, &active, true);
+                assert_eq!(buf[(1, 1)].symbol(), "▶");
+                assert_eq!(buf[(1, 1)].fg, expected);
+                assert_ne!(buf[(1, 1)].bg, expected);
+                assert_eq!(buf[(0, 0)].fg, expected);
+                assert_eq!(buf[(2, 1)].symbol(), "T");
+                let inactive = node_palette(&map, &theme, node, false, false);
+                draw_node(&mut buf, area, &viewport, &theme, node, &inactive, false);
+                assert_eq!(buf[(1, 1)].symbol(), " ");
+                assert_eq!(buf[(0, 0)].fg, theme.rgb(Rgb::new(255, 0, 0)));
+            }
+        }
+        let custom = crate::config::CustomThemeConfig {
+            background: Some("#ffffff".into()),
+            ..Default::default()
+        };
+        let (theme, _) = Theme::resolve("custom", Some(&custom));
+        assert!(!theme.dark);
     }
 
     #[test]
