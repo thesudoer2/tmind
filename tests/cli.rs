@@ -9,7 +9,7 @@ use std::process::{Command, Output};
 use tempfile::TempDir;
 
 fn binary() -> &'static str {
-    env!("CARGO_BIN_EXE_mindmap")
+    env!("CARGO_BIN_EXE_tmind")
 }
 
 struct Cli {
@@ -39,7 +39,7 @@ impl Cli {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        self.command().args(args).output().expect("run mindmap")
+        self.command().args(args).output().expect("run tmind")
     }
 
     fn stdout(&self, args: &[&str]) -> String {
@@ -91,7 +91,7 @@ fn help_version_and_unknown_arguments_are_handled() {
     assert!(help.contains("keyboard-first"));
     assert!(help.contains("export"));
     let version = cli.stdout(&["--version"]);
-    assert!(version.contains("mindmap"));
+    assert!(version.contains("tmind"));
     let error = cli.stderr(&["definitely-not-a-command"]);
     assert!(error.contains("unrecognized subcommand") || error.contains("unexpected"));
     let error = cli.stderr(&["export"]);
@@ -103,7 +103,7 @@ fn list_is_friendly_for_empty_and_populated_stores() {
     let cli = Cli::new();
     let empty = cli.stdout(&["list"]);
     assert!(empty.contains("No mind maps yet"));
-    assert!(empty.contains("mindmap new"));
+    assert!(empty.contains("tmind new"));
 
     cli.create("Zeta project");
     cli.create("Alpha project");
@@ -349,7 +349,7 @@ fn explicit_missing_configuration_is_an_error() {
 #[test]
 fn invalid_discovered_configuration_warns_and_uses_defaults() {
     let cli = Cli::new();
-    let config_dir = cli.config_home.path().join("mindmap");
+    let config_dir = cli.config_home.path().join("tmind");
     fs::create_dir_all(&config_dir).expect("config dir");
     fs::write(config_dir.join("config.toml"), "theme = [not valid toml").expect("bad config");
     let output = cli.run(&["list"]);

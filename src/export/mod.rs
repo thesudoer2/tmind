@@ -367,7 +367,7 @@ pub fn default_filename(map_name: &str, format: ExportFormat) -> String {
         slug.pop();
     }
     if slug.is_empty() {
-        slug = "mindmap".to_string();
+        slug = "tmind".to_string();
     }
     format!("{slug}.{}", format.extension())
 }
@@ -381,7 +381,7 @@ pub fn with_format_extension(path: &Path, format: ExportFormat) -> PathBuf {
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
-            .unwrap_or("mindmap");
+            .unwrap_or("tmind");
         path.set_file_name(format!("{name}.{}", format.extension()));
         path
     }
@@ -450,7 +450,7 @@ mod tests {
         );
         assert_eq!(
             default_filename("日本語", ExportFormat::Markdown),
-            "mindmap.md"
+            "tmind.md"
         );
     }
 

@@ -37,13 +37,13 @@ const TICK: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "mindmap",
+    name = "tmind",
     version,
     about = "Spatial mind maps for the terminal",
-    long_about = "mindmap is a keyboard-first, mouse-friendly TUI mind-mapping tool.\n\
+    long_about = "tmind is a keyboard-first, mouse-friendly TUI mind-mapping tool.\n\
                   Run without a command to open the home page, or use the commands below\n\
                   for scripting and headless exports.",
-    after_help = "Examples:\n  mindmap\n  mindmap new \"Project Planning\" --open\n  mindmap open \"Project Planning\"\n  mindmap export \"Project Planning\" --format svg --output project.svg --theme dark --include-descriptions\n  mindmap export \"Project Planning\" --format markdown"
+    after_help = "Examples:\n  tmind\n  tmind new \"Project Planning\" --open\n  tmind open \"Project Planning\"\n  tmind export \"Project Planning\" --format svg --output project.svg --theme dark --include-descriptions\n  tmind export \"Project Planning\" --format markdown"
 )]
 struct Cli {
     /// Use a specific configuration file instead of the XDG default.
@@ -209,7 +209,7 @@ fn load_config(paths: &Paths, explicit: Option<&Path>) -> Result<Config> {
 
 fn print_warnings(warnings: &[String]) {
     for warning in warnings {
-        eprintln!("mindmap: warning: {warning}");
+        eprintln!("tmind: warning: {warning}");
     }
 }
 
@@ -234,7 +234,7 @@ fn list_maps(store: &Store, config: &Config, warnings: &[String]) -> Result<()> 
     let mut stdout = io::stdout().lock();
     if entries.is_empty() {
         writeln!(stdout, "No mind maps yet.")?;
-        writeln!(stdout, "Create one with: mindmap new \"My Project\"")?;
+        writeln!(stdout, "Create one with: tmind new \"My Project\"")?;
         return Ok(());
     }
     writeln!(
@@ -276,7 +276,7 @@ fn list_maps(store: &Store, config: &Config, warnings: &[String]) -> Result<()> 
             }
             MapEntry::Broken(broken) => {
                 eprintln!(
-                    "mindmap: warning: unreadable map file {}: {}",
+                    "tmind: warning: unreadable map file {}: {}",
                     broken.path.display(),
                     broken.error
                 );
@@ -319,7 +319,7 @@ fn new_map(
     if open {
         launch_tui(store.paths.clone(), config, warnings, Some(map.id))
     } else {
-        println!("Open it with: mindmap open \"{}\"", map.name);
+        println!("Open it with: tmind open \"{}\"", map.name);
         Ok(())
     }
 }
@@ -368,7 +368,7 @@ fn import_map(
     if open {
         launch_tui(store.paths.clone(), config, warnings, Some(map.id))
     } else {
-        println!("Open it with: mindmap open \"{}\"", map.name);
+        println!("Open it with: tmind open \"{}\"", map.name);
         Ok(())
     }
 }
@@ -379,7 +379,7 @@ fn export_map(store: &Store, config: &Config, args: ExportArgs) -> Result<()> {
     let loaded = store.load(summary.id)?;
     let map = loaded.map;
     if let Some(warning) = &loaded.warning {
-        eprintln!("mindmap: warning: {warning}");
+        eprintln!("tmind: warning: {warning}");
     }
     let (theme, theme_warnings) = Theme::resolve(&config.theme, config.custom_theme.as_ref());
     print_warnings(&theme_warnings);

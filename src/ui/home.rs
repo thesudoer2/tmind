@@ -124,7 +124,7 @@ fn toolbar_actions(app: &App) -> Vec<(Action, &'static str, String)> {
 
 fn draw_header(app: &App, frame: &mut Frame, area: Rect) {
     let theme = &app.ui_theme;
-    let title = "◆ mindmap";
+    let title = "◆ tmind";
     put_text(
         frame.buffer_mut(),
         area,

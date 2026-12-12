@@ -1,9 +1,9 @@
-# Example mindmap configuration.
+# Example tmind configuration.
 #
 # Copy this file to:
-#   ~/.config/mindmap/config.toml
+#   ~/.config/tmind/config.toml
 # or pass it with:
-#   mindmap --config /path/to/config.toml
+#   tmind --config /path/to/config.toml
 #
 # Every field is optional; omitted fields use the defaults shown below.
 
@@ -47,7 +47,7 @@ color_mode = "auto"
 # "Meta", arrow names, F-keys, Space, Esc, etc. Multi-key sequences are
 # space-separated, e.g. "z c".
 #
-# Run `mindmap` and open Help (?) to see the effective shortcuts, or check
+# Run `tmind` and open Help (?) to see the effective shortcuts, or check
 # stderr at startup for conflicts such as duplicate or prefix sequences.
 [keys]
 # save = "Ctrl+S"

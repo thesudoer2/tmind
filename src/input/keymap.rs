@@ -132,7 +132,7 @@ impl Action {
         match self {
             Action::Help => "Open searchable help",
             Action::Save => "Save the current mind map",
-            Action::QuitApp => "Quit mindmap",
+            Action::QuitApp => "Quit tmind",
             Action::ContextMenu => "Open the context menu",
             Action::Escape => "Cancel the current operation",
             Action::Up => "Select previous / move up",

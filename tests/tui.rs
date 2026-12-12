@@ -19,8 +19,8 @@ fn have(command: &str) -> bool {
 
 fn run_in_terminal(data: &TempDir, config_home: &TempDir, extra: &str, keys: &str) -> String {
     let script = format!(
-        "stty rows 40 cols 120; timeout 15 {} --data-dir '{}' {extra}",
-        env!("CARGO_BIN_EXE_mindmap"),
+        "stty rows 40 cols 120; timeout --foreground 15 {} --data-dir '{}' {extra}",
+        env!("CARGO_BIN_EXE_tmind"),
         data.path().display()
     );
     let mut child = Command::new("script")
@@ -77,7 +77,7 @@ fn tui_opens_a_map_and_can_disable_mouse_capture() {
     }
     let data = TempDir::new().expect("data");
     let config = TempDir::new().expect("config");
-    let output = Command::new(env!("CARGO_BIN_EXE_mindmap"))
+    let output = Command::new(env!("CARGO_BIN_EXE_tmind"))
         .args(["--data-dir", data.path().to_str().expect("utf8")])
         .arg("new")
         .arg("Terminal map")

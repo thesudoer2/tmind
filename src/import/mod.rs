@@ -708,7 +708,7 @@ mod tests {
         assert_eq!(loaded.node_count(), 2);
 
         let sniffed = dir.path().join("sniffed.data");
-        std::fs::write(&sniffed, "{\"format\": \"mindmap\", \"map\": {}}").unwrap();
+        std::fs::write(&sniffed, "{\"format\": \"tmind\", \"map\": {}}").unwrap();
         assert!(import_path(&sniffed).is_err());
 
         let binary = dir.path().join("binary.json");
@@ -738,7 +738,7 @@ mod tests {
         assert!(imported.root().parent_id.is_none());
         imported.validate().unwrap();
 
-        let json = r#"{"format":"not-mindmap"}"#;
+        let json = r#"{"format":"not-tmind"}"#;
         assert!(import_str(json, ImportFormat::NativeJson).is_err());
     }
 

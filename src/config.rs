@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const APP_NAME: &str = "mindmap";
+pub const APP_NAME: &str = "tmind";
 
 /// One or more shortcut sequences assigned to an action.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -1,5 +1,5 @@
 [package]
-name = "mindmap"
+name = "tmind"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.75"
@@ -10,7 +10,7 @@ keywords = ["tui", "mindmap", "ratatui", "svg", "productivity"]
 categories = ["command-line-utilities"]
 
 [[bin]]
-name = "mindmap"
+name = "tmind"
 path = "src/main.rs"
 
 [dependencies]

@@ -1,4 +1,4 @@
-//! Mindmap — a fast, keyboard-first and mouse-friendly TUI mind-mapping tool.
+//! tmind — a fast, keyboard-first and mouse-friendly TUI mind-mapping tool.
 
 pub mod app;
 pub mod cli;

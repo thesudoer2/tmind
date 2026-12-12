@@ -291,23 +291,23 @@ pub fn render(map: &MindMap, settings: &ExportSettings, theme: &Theme) -> String
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     let _ = writeln!(
         out,
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{document_width}\" height=\"{document_height}\" viewBox=\"0 0 {document_width} {document_height}\" role=\"img\" aria-labelledby=\"mindmap-title mindmap-desc\" font-family=\"ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace\">"
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{document_width}\" height=\"{document_height}\" viewBox=\"0 0 {document_width} {document_height}\" role=\"img\" aria-labelledby=\"tmind-title tmind-desc\" font-family=\"ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace\">"
     );
     let _ = writeln!(
         out,
-        "  <title id=\"mindmap-title\">{}</title>",
+        "  <title id=\"tmind-title\">{}</title>",
         xml_escape(&map.name)
     );
     let _ = writeln!(
         out,
-        "  <desc id=\"mindmap-desc\">Mind map {} generated offline by mindmap. {} nodes.</desc>",
+        "  <desc id=\"tmind-desc\">Mind map {} generated offline by tmind. {} nodes.</desc>",
         xml_escape(&map.name),
         map.node_count()
     );
     if let Ok(metadata) = serde_json::to_string(map) {
         let _ = writeln!(
             out,
-            "  <metadata id=\"mindmap-data\">{}</metadata>",
+            "  <metadata id=\"tmind-data\">{}</metadata>",
             xml_escape(&metadata)
         );
     }

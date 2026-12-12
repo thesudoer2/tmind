@@ -1,4 +1,4 @@
-# mindmap
+# tmind
 
 A modern, keyboard-first, mouse-friendly mind-mapping application that runs
 entirely in your terminal. It renders a real spatial canvas with Unicode box
@@ -70,27 +70,26 @@ recovery.
 ### Build from source
 
 ```bash
-git clone <repository-url>
-cd mindmap
+cd tmind
 cargo build --release
-./target/release/mindmap
+./target/release/tmind
 ```
 
 To install into your Cargo bin directory:
 
 ```bash
 cargo install --path .
-mindmap
+tmind
 ```
 
 ## Quick start
 
 ```bash
-mindmap                        # home page
-mindmap new "Project Plan"     # create a map headlessly
-mindmap open "Project Plan"    # open it in the TUI
-mindmap list                   # list stored maps
-mindmap export "Project Plan" --format svg --output project.svg
+tmind                        # home page
+tmind new "Project Plan"     # create a map headlessly
+tmind open "Project Plan"    # open it in the TUI
+tmind list                   # list stored maps
+tmind export "Project Plan" --format svg --output project.svg
 ```
 
 Inside the editor, press `Tab` to add a child, `Enter` to add a sibling, `e`
@@ -100,7 +99,7 @@ to rename, `n` to edit notes, `Space` to fold, `/` to search, `?` for help, and
 ## Command-line interface
 
 ```
-mindmap [--config PATH] [--data-dir DIR] [--no-mouse] [COMMAND]
+tmind [--config PATH] [--data-dir DIR] [--no-mouse] [COMMAND]
 ```
 
 | Command | Purpose |
@@ -121,12 +120,12 @@ SVG-specific options include `--output`, `--theme {current,light,dark}`,
 map with folded branches expanded; the current folding state is never changed.
 
 ```bash
-mindmap export "Project Plan" --format svg --output plan.svg \
+tmind export "Project Plan" --format svg --output plan.svg \
     --theme dark --include-descriptions --connections orthogonal
 
-mindmap export "Project Plan" --format markdown --output plan.md
-mindmap export "Project Plan" --format mermaid
-mindmap export "Project Plan" --format mm
+tmind export "Project Plan" --format markdown --output plan.md
+tmind export "Project Plan" --format mermaid
+tmind export "Project Plan" --format mm
 ```
 
 Ambiguous names are rejected with an error; an exact case-insensitive name wins
@@ -276,8 +275,8 @@ addition to color.
 Paths follow XDG conventions:
 
 ```
-~/.config/mindmap/config.toml
-~/.local/share/mindmap/
+~/.config/tmind/config.toml
+~/.local/share/tmind/
 ├── maps/<uuid>.json
 └── backups/
 ```
@@ -288,14 +287,25 @@ options include theme, layout, mouse capture, autosave delay, backup retention,
 history limit, spacing, node width, minimap, description panel, color mode,
 custom theme colors, and shortcut overrides.
 
+### Opening maps from a previous installation
+
+The default data and configuration directories now use `tmind`. To open an
+existing installation in place, point the new executable at its directories.
+
+```bash
+tmind --data-dir "${XDG_DATA_HOME:-$HOME/.local/share}/mindmap" \
+      --config "${XDG_CONFIG_HOME:-$HOME/.config}/mindmap/config.toml"
+```
+
+Native JSON maps and backups remain compatible.
+
 ## Storage format
 
 Each map is a separate JSON document with a versioned envelope:
 
 ```json
 {
-  "format": "mindmap",
-  "version": 1,
+  "schema_version": 1,
   "map": {
     "id": "…",
     "name": "Project",

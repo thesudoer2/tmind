@@ -1,6 +1,6 @@
 fn main() {
-    if let Err(err) = mindmap::cli::run() {
-        eprintln!("mindmap: {err}");
+    if let Err(err) = tmind::cli::run() {
+        eprintln!("tmind: {err}");
         std::process::exit(1);
     }
 }
