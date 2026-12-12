@@ -555,12 +555,12 @@ fn draw_empty(app: &App, frame: &mut Frame, area: Rect, hits: &mut Vec<(Rect, Ui
                 .bg(theme.surface),
         );
     }
-    if app.home.query.trim().is_empty() {
+    if app.home.query.trim().is_empty() && panel.height >= 8 && panel.width >= 20 {
         let button = crate::ui::widgets::button(
             frame,
             Rect {
                 x: inner.x + (inner.width.saturating_sub(14)) / 2,
-                y: inner.y + 6,
+                y: panel.y + panel.height.saturating_sub(2),
                 width: 14,
                 height: 1,
             },
@@ -657,6 +657,19 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect, hits: &mut Vec<(Rect, Ui
         Style::default().fg(theme.foreground).bg(theme.background),
     );
     if layout.header.width == 0 {
+        return;
+    }
+    // Terminals can be resized very small. Render the header alone instead of
+    // trying to fit panels and rows outside the buffer.
+    if area.width < 24 || area.height < 8 {
+        draw_header(
+            app,
+            frame,
+            Rect {
+                height: area.height.min(2),
+                ..area
+            },
+        );
         return;
     }
     draw_header(app, frame, layout.header);

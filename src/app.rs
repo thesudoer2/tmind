@@ -3816,6 +3816,12 @@ pub const EXPORT_OPTION_LABELS: &[(&str, &str)] = &[
 mod tests {
     use super::*;
     use crate::config::Paths;
+    use crate::domain::{LayoutKind, NamedColor, NodeColor};
+    use crate::export::{ConnectionStyle, ExportFormat, SvgBackground, SvgScope, SvgThemeChoice};
+    use crate::input::Action;
+    use crate::storage::BrokenMap;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
     use tempfile::TempDir;
 
     fn test_app() -> (App, TempDir) {
@@ -3825,6 +3831,78 @@ mod tests {
         let store = Store::new(paths.clone(), 3);
         let app = App::new(paths, Config::default(), store, Vec::new()).unwrap();
         (app, dir)
+    }
+
+    /// A map with enough structure to exercise every renderer branch.
+    fn rich_app() -> (App, TempDir, Uuid, Uuid, Uuid) {
+        let (mut app, dir) = test_app();
+        let mut map = MindMap::new("Rich <Map> & Notes");
+        map.description =
+            Some("A map used to exercise the terminal renderer and every dialog.".into());
+        map.layout = LayoutKind::Balanced;
+        let root = map.root_id;
+        let alpha = map.add_child_direct(root, "Alpha").unwrap();
+        let beta = map.add_child_direct(root, "Beta").unwrap();
+        let auth = map.add_child_direct(alpha, "Auth & Session").unwrap();
+        map.add_child_direct(alpha, "A very long node title that must wrap neatly")
+            .unwrap();
+        map.add_child_direct(beta, "日本語のノード").unwrap();
+        let deep = map.add_child_direct(beta, "Deep").unwrap();
+        map.add_child_direct(deep, "Deeper").unwrap();
+        map.set_description(
+            auth,
+            Some(
+                "# Authentication\n\n- tokens\n- sessions\n\n```rust\nlet x = 1;\n```\n\nA long note used to test scrolling in the side panel and Markdown preview. It keeps going so the panel has to wrap several lines and display a scroll hint.".into(),
+            ),
+        );
+        map.set_description(root, Some("Root notes".into()));
+        map.nodes.get_mut(&alpha).unwrap().style.foreground =
+            Some(NodeColor::Named(NamedColor::Blue));
+        map.nodes.get_mut(&beta).unwrap().style.background = Some(NodeColor::Rgb {
+            r: 12,
+            g: 34,
+            b: 56,
+        });
+        map.layout = LayoutKind::Balanced;
+        app.store.save(&mut map).unwrap();
+        app.refresh_home();
+        let id = map.id;
+        assert!(app.open_map_id(id));
+        let editor = app.editor.as_mut().unwrap();
+        editor.description_panel = true;
+        editor.show_minimap = true;
+        editor.selected = auth;
+        editor.search_query = "deep".into();
+        editor.search_hits = editor.map.search("deep");
+        app.mode = Mode::Normal;
+        (app, dir, root, alpha, auth)
+    }
+
+    fn render(app: &mut App, width: u16, height: u16) {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::ui::render(app, frame);
+            })
+            .unwrap();
+    }
+
+    fn click(app: &mut App, x: u16, y: u16) {
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+
+    fn hit_point(app: &App, wanted: UiHit) -> Option<(u16, u16)> {
+        app.ui_hits
+            .iter()
+            .rev()
+            .find(|(_, hit)| *hit == wanted)
+            .map(|(rect, _)| (rect.x + rect.width / 2, rect.y))
     }
 
     #[test]
@@ -3878,5 +3956,945 @@ mod tests {
         }
         assert_eq!(field, ExportField::Format);
         assert_eq!(ExportField::Format.previous(), ExportField::Cancel);
+    }
+
+    #[test]
+    fn home_renders_empty_filtered_broken_and_scrolled_lists() {
+        let (mut app, dir) = test_app();
+        render(&mut app, 120, 36);
+        render(&mut app, 20, 6);
+        app.home.query = "nothing".into();
+        app.home.rebuild();
+        render(&mut app, 80, 24);
+        app.home.query.clear();
+        app.home.rebuild();
+        for index in 0..24 {
+            let mut map = MindMap::new(format!("Map {index}"));
+            map.description = if index % 3 == 0 {
+                Some(format!("Description for map {index} with a long tail"))
+            } else {
+                None
+            };
+            app.store.save(&mut map).unwrap();
+        }
+        app.home.entries.push(MapEntry::Broken(BrokenMap {
+            path: dir.path().join("broken.json"),
+            file_id: None,
+            error: "invalid JSON".into(),
+        }));
+        app.home.entries.push(MapEntry::Broken(BrokenMap {
+            path: dir.path().join("broken-with-id.json"),
+            file_id: Some(Uuid::new_v4()),
+            error: "future schema".into(),
+        }));
+        app.home.selected = 20;
+        app.home.rebuild();
+        for (width, height) in [(140, 40), (100, 24), (70, 18), (50, 12), (30, 8)] {
+            render(&mut app, width, height);
+        }
+        app.home.error = Some("a home page error".into());
+        app.info("a notification");
+        render(&mut app, 100, 24);
+    }
+
+    #[test]
+    fn editor_renders_sizes_layouts_and_visual_modes() {
+        let (mut app, _dir, _root, alpha, _auth) = rich_app();
+        for size in [(150, 45), (120, 36), (90, 30), (60, 20), (30, 10), (10, 4)] {
+            render(&mut app, size.0, size.1);
+        }
+        for layout in [
+            LayoutKind::Balanced,
+            LayoutKind::LeftToRight,
+            LayoutKind::RightToLeft,
+            LayoutKind::TopToBottom,
+        ] {
+            if let Some(editor) = app.editor.as_mut() {
+                editor.map.layout = layout;
+                editor.layout_dirty = true;
+                editor.detail = DetailLevel::Detailed;
+            }
+            render(&mut app, 120, 36);
+            if let Some(editor) = app.editor.as_mut() {
+                editor.detail = DetailLevel::Compact;
+            }
+            render(&mut app, 120, 36);
+        }
+        if let Some(editor) = app.editor.as_mut() {
+            editor.selected = alpha;
+            editor.map.nodes.get_mut(&alpha).unwrap().collapsed = true;
+            editor.description_panel = false;
+            editor.show_minimap = true;
+            editor.dirty = true;
+            editor.read_warning = Some("recovered from backup".into());
+        }
+        render(&mut app, 110, 30);
+        app.mode = Mode::MoveMove(MoveState {
+            node: alpha,
+            destination: app.editor.as_ref().unwrap().map.root_id,
+        });
+        render(&mut app, 110, 30);
+        app.mode = Mode::Normal;
+        app.notice = Some(Notice {
+            text: "saved".into(),
+            level: NoticeLevel::Warning,
+            created: Instant::now(),
+        });
+        render(&mut app, 110, 30);
+        app.notice = Some(Notice {
+            text: "boom".into(),
+            level: NoticeLevel::Error,
+            created: Instant::now(),
+        });
+        render(&mut app, 110, 30);
+        app.notice = None;
+    }
+
+    #[test]
+    fn every_dialog_renders_in_normal_and_tiny_terminals() {
+        let (mut app, _dir, root, alpha, auth) = rich_app();
+        let mut modes = Vec::new();
+        for kind in [
+            PromptKind::NewMap,
+            PromptKind::RenameMap,
+            PromptKind::NodeTitle(alpha),
+            PromptKind::HomeSearch,
+            PromptKind::EditorSearch,
+            PromptKind::ImportPath,
+            PromptKind::ExpandDepth,
+        ] {
+            let mut prompt = PromptState::single(kind, "sample text", false);
+            prompt.error = Some("sample prompt error".into());
+            modes.push(Mode::Prompt(prompt));
+        }
+        modes.push(Mode::Prompt(PromptState::single(
+            PromptKind::MapDescription,
+            "# Markdown\\n\\n- one\\n- two\\n\\nSome notes",
+            true,
+        )));
+        modes.push(Mode::Description(DescriptionState {
+            id: auth,
+            title: "Auth & Session".into(),
+            input: TextArea::new("# Heading\\n\\n- item\\n\\n```\\ncode\\n```", true),
+            preview: true,
+            discard_armed: true,
+            original: "old".into(),
+        }));
+        modes.push(Mode::Description(DescriptionState {
+            id: root,
+            title: "Root".into(),
+            input: TextArea::new("", true),
+            preview: false,
+            discard_armed: false,
+            original: String::new(),
+        }));
+        modes.push(Mode::Confirm(ConfirmState {
+            kind: ConfirmKind::DeleteMap(Uuid::new_v4()),
+            yes: true,
+            message: "Delete this map?".into(),
+        }));
+        modes.push(Mode::Confirm(ConfirmState {
+            kind: ConfirmKind::OverwriteExport,
+            yes: false,
+            message: "Overwrite?".into(),
+        }));
+        for target in [ColorTarget::Node(auth), ColorTarget::Map(Uuid::new_v4())] {
+            for focus in [ColorFocus::Slot, ColorFocus::Palette, ColorFocus::Custom] {
+                let mut picker = ColorPickerState::new(target, ColorSlot::Foreground, false);
+                picker.focus = focus;
+                picker.index = ColorPickerState::CUSTOM_INDEX;
+                picker.custom = TextArea::single_line("#abcdef");
+                picker.error = Some("bad color".into());
+                modes.push(Mode::ColorPicker(picker));
+            }
+        }
+        modes.push(Mode::ColorPicker(ColorPickerState::new(
+            ColorTarget::Node(auth),
+            ColorSlot::Background,
+            true,
+        )));
+        for format in ExportFormat::ALL {
+            let mut state = ExportState::new(
+                format,
+                PathBuf::from("/tmp/export-output"),
+                "Rich map".into(),
+            );
+            state.settings.scope = SvgScope::Visible;
+            state.settings.subtree_root = Some(alpha);
+            state.settings.expand_all = false;
+            state.settings.include_descriptions = true;
+            state.settings.background = SvgBackground::Transparent;
+            state.settings.theme = SvgThemeChoice::Dark;
+            state.settings.connections = ConnectionStyle::Orthogonal;
+            state.error = Some("export error".into());
+            state.field = ExportField::Path;
+            modes.push(Mode::Export(state));
+        }
+        modes.push(Mode::ThemePicker(ThemePickerState {
+            names: Theme::all_names()
+                .iter()
+                .map(|name| name.to_string())
+                .collect(),
+            index: 2,
+        }));
+        let mut settings = SettingsState {
+            config: Config::default(),
+            field: SettingField::Theme,
+            error: Some("settings error".into()),
+        };
+        settings.config.backup_retention = 1;
+        settings.config.history_limit = 1;
+        settings.config.vertical_gap = 1;
+        modes.push(Mode::Settings(settings));
+        let mut help = HelpState::new();
+        help.focus = HelpFocus::List;
+        help.selected = 99;
+        help.scroll = 99;
+        help.query = TextArea::single_line("mouse");
+        modes.push(Mode::Help(help));
+        let mut help = HelpState::new();
+        help.query = TextArea::single_line("no-such-entry");
+        modes.push(Mode::Help(help));
+        app.mode = Mode::Help(HelpState::new());
+        render(&mut app, 130, 40);
+        for position in [(0, 0), (100, 30)] {
+            for target in [
+                ContextTarget::Home,
+                ContextTarget::Node(auth),
+                ContextTarget::Canvas,
+            ] {
+                modes.push(Mode::ContextMenu(ContextMenuState {
+                    target,
+                    items: app.build_context_items(target),
+                    selected: 0,
+                    position,
+                    size: (0, 0),
+                }));
+            }
+        }
+        modes.push(Mode::MoveMove(MoveState {
+            node: alpha,
+            destination: root,
+        }));
+        for mode in modes {
+            app.mode = mode;
+            render(&mut app, 130, 40);
+            render(&mut app, 42, 14);
+        }
+    }
+
+    #[test]
+    fn prompt_mouse_buttons_submit_and_cancel() {
+        let (mut app, _dir) = test_app();
+        app.dispatch(Action::NewMap);
+        for ch in "Mouse map".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        render(&mut app, 120, 36);
+        let (x, y) = hit_point(&app, UiHit::Button(Button::Confirm)).unwrap();
+        click(&mut app, x, y);
+        assert_eq!(app.screen, Screen::Editor);
+
+        app.dispatch(Action::EditTitle);
+        for ch in "renamed".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        render(&mut app, 120, 36);
+        let (x, y) = hit_point(&app, UiHit::Button(Button::Confirm)).unwrap();
+        click(&mut app, x, y);
+        assert_eq!(
+            app.editor
+                .as_ref()
+                .unwrap()
+                .map
+                .get(app.editor.as_ref().unwrap().selected)
+                .unwrap()
+                .title,
+            "renamed"
+        );
+
+        app.dispatch(Action::EditTitle);
+        render(&mut app, 120, 36);
+        let (x, y) = hit_point(&app, UiHit::Button(Button::Cancel)).unwrap();
+        click(&mut app, x, y);
+        assert!(matches!(app.mode, Mode::Normal));
+
+        app.dispatch(Action::Search);
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        render(&mut app, 120, 36);
+        let (x, y) = hit_point(&app, UiHit::Button(Button::Cancel)).unwrap();
+        click(&mut app, x, y);
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn description_mouse_save_and_discard_confirmation() {
+        let (mut app, _dir, _root, _alpha, auth) = rich_app();
+        app.dispatch(Action::EditDescription);
+        assert!(matches!(app.mode, Mode::Description(_)));
+        app.handle_paste("more notes".into());
+        render(&mut app, 120, 36);
+        let (x, y) = hit_point(&app, UiHit::Button(Button::Confirm)).unwrap();
+        click(&mut app, x, y);
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(app
+            .editor
+            .as_ref()
+            .unwrap()
+            .map
+            .get(auth)
+            .unwrap()
+            .description
+            .as_deref()
+            .unwrap()
+            .contains("more notes"));
+
+        app.dispatch(Action::EditDescription);
+        app.handle_paste("discard me".into());
+        render(&mut app, 120, 36);
+        let (x, y) = hit_point(&app, UiHit::Button(Button::Cancel)).unwrap();
+        click(&mut app, x, y);
+        assert!(matches!(app.mode, Mode::Description(_)));
+        render(&mut app, 120, 36);
+        let (x, y) = hit_point(&app, UiHit::Button(Button::Cancel)).unwrap();
+        click(&mut app, x, y);
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(!app
+            .editor
+            .as_ref()
+            .unwrap()
+            .map
+            .get(auth)
+            .unwrap()
+            .description
+            .as_deref()
+            .unwrap()
+            .contains("discard me"));
+    }
+
+    #[test]
+    fn export_and_settings_mouse_buttons_follow_keyboard_behavior() {
+        let (mut app, _dir, _root, _alpha, _auth) = rich_app();
+        app.dispatch(Action::Export);
+        render(&mut app, 120, 40);
+        let cancel = hit_point(&app, UiHit::Button(Button::Cancel)).unwrap();
+        click(&mut app, cancel.0, cancel.1);
+        assert!(matches!(app.mode, Mode::Normal));
+
+        app.dispatch(Action::Export);
+        if let Mode::Export(state) = &mut app.mode {
+            state.path = TextArea::single_line(
+                _dir.path()
+                    .join("mouse-export.svg")
+                    .to_string_lossy()
+                    .to_string(),
+            );
+        }
+        render(&mut app, 120, 40);
+        let export = hit_point(&app, UiHit::Button(Button::Confirm)).unwrap();
+        click(&mut app, export.0, export.1);
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(_dir.path().join("mouse-export.svg").exists());
+
+        app.dispatch(Action::Settings);
+        render(&mut app, 120, 40);
+        let cancel = hit_point(&app, UiHit::Button(Button::Cancel)).unwrap();
+        click(&mut app, cancel.0, cancel.1);
+        assert!(matches!(app.mode, Mode::Normal));
+
+        app.dispatch(Action::Settings);
+        if let Mode::Settings(state) = &mut app.mode {
+            state.config.theme = "nord".into();
+        }
+        render(&mut app, 120, 40);
+        let save = hit_point(&app, UiHit::Button(Button::Confirm)).unwrap();
+        click(&mut app, save.0, save.1);
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.config.theme, "nord");
+    }
+
+    #[test]
+    fn color_and_theme_picker_mouse_rows_apply_immediately() {
+        let (mut app, _dir, _root, alpha, _auth) = rich_app();
+        app.dispatch(Action::Color);
+        render(&mut app, 130, 40);
+        let row = hit_point(&app, UiHit::Row(ColorPickerState::FIRST_NAMED + 2)).unwrap();
+        click(&mut app, row.0, row.1);
+        // Picking a swatch applies it immediately and closes the picker.
+        assert!(matches!(app.mode, Mode::Normal));
+        let color = app
+            .editor
+            .as_ref()
+            .unwrap()
+            .map
+            .get(alpha)
+            .unwrap()
+            .style
+            .foreground;
+        assert!(color.is_some());
+
+        app.dispatch(Action::Theme);
+        render(&mut app, 130, 40);
+        let row = hit_point(&app, UiHit::Row(3)).unwrap();
+        click(&mut app, row.0, row.1);
+        // Selecting a theme preview row applies and closes the picker.
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn home_mouse_selects_opens_toolbar_and_context_menu() {
+        let (mut app, _dir) = test_app();
+        for name in ["First", "Second"] {
+            let mut map = MindMap::new(name);
+            app.store.save(&mut map).unwrap();
+        }
+        app.refresh_home();
+        render(&mut app, 120, 36);
+        let row = hit_point(&app, UiHit::HomeRow(1)).unwrap();
+        click(&mut app, row.0, row.1);
+        assert_eq!(app.home.selected, 1);
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: row.0,
+            row: row.1,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(matches!(app.mode, Mode::ContextMenu(_)));
+        app.mode = Mode::Normal;
+        let action = hit_point(&app, UiHit::Action(Action::NewMap)).unwrap();
+        click(&mut app, action.0, action.1);
+        assert!(matches!(app.mode, Mode::Prompt(_)));
+        app.mode = Mode::Normal;
+        render(&mut app, 120, 36);
+        let row = hit_point(&app, UiHit::HomeRow(0)).unwrap();
+        click(&mut app, row.0, row.1);
+        click(&mut app, row.0, row.1);
+        assert_eq!(app.screen, Screen::Editor);
+    }
+
+    #[test]
+    fn editor_mouse_indicators_scroll_drag_and_minimap_work() {
+        let (mut app, _dir, root, alpha, auth) = rich_app();
+        if let Some(editor) = app.editor.as_mut() {
+            editor.selected = root;
+        }
+        render(&mut app, 120, 36);
+        let fold = app
+            .ui_hits
+            .iter()
+            .rev()
+            .find(
+                |(_, hit)| matches!(hit, UiHit::Node(id, Some(NodeIndicator::Fold)) if *id == root),
+            )
+            .map(|(rect, _)| (rect.x, rect.y))
+            .unwrap();
+        click(&mut app, fold.0, fold.1);
+        assert!(app.editor.as_ref().unwrap().map.collapsed(root));
+
+        if let Some(editor) = app.editor.as_mut() {
+            editor.map.nodes.get_mut(&root).unwrap().collapsed = false;
+            editor.layout_dirty = true;
+        }
+        render(&mut app, 120, 36);
+        let desc = app
+            .ui_hits
+            .iter()
+            .rev()
+            .find(|(_, hit)| {
+                matches!(hit, UiHit::Node(id, Some(NodeIndicator::Description)) if *id == auth)
+            })
+            .map(|(rect, _)| (rect.x, rect.y))
+            .unwrap();
+        click(&mut app, desc.0, desc.1);
+        assert!(matches!(app.mode, Mode::Description(_)));
+        app.mode = Mode::Normal;
+
+        render(&mut app, 120, 36);
+        let color = hit_point(&app, UiHit::Node(alpha, Some(NodeIndicator::Color))).unwrap();
+        click(&mut app, color.0, color.1);
+        assert!(matches!(app.mode, Mode::ColorPicker(_)));
+        app.mode = Mode::Normal;
+
+        render(&mut app, 120, 36);
+        let node = hit_point(&app, UiHit::Node(alpha, None)).unwrap();
+        click(&mut app, node.0, node.1);
+        assert_eq!(app.editor.as_ref().unwrap().selected, alpha);
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: node.0 + 2,
+            row: node.1 + 1,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: node.0 + 2,
+            row: node.1 + 1,
+            modifiers: KeyModifiers::NONE,
+        });
+
+        render(&mut app, 120, 36);
+        let canvas = hit_point(&app, UiHit::Canvas).unwrap();
+        click(&mut app, canvas.0, canvas.1);
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: canvas.0 + 4,
+            row: canvas.1 + 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: canvas.0 + 4,
+            row: canvas.1 + 2,
+            modifiers: KeyModifiers::NONE,
+        });
+
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: canvas.0,
+            row: canvas.1,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollRight,
+            column: canvas.0,
+            row: canvas.1,
+            modifiers: KeyModifiers::SHIFT,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: canvas.0,
+            row: canvas.1,
+            modifiers: KeyModifiers::CONTROL,
+        });
+
+        render(&mut app, 120, 36);
+        let minimap = hit_point(&app, UiHit::Minimap).unwrap();
+        click(&mut app, minimap.0, minimap.1);
+
+        render(&mut app, 120, 36);
+        let node = hit_point(&app, UiHit::Node(auth, None)).unwrap();
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: node.0,
+            row: node.1,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(matches!(app.mode, Mode::ContextMenu(_)));
+    }
+
+    #[test]
+    fn context_menu_mouse_and_keyboard_choose_items() {
+        let (mut app, _dir, _root, alpha, _auth) = rich_app();
+        app.dispatch(Action::ContextMenu);
+        assert!(matches!(app.mode, Mode::ContextMenu(_)));
+        render(&mut app, 120, 36);
+        let row = hit_point(&app, UiHit::Row(0)).unwrap();
+        click(&mut app, row.0, row.1);
+        assert!(matches!(app.mode, Mode::Prompt(_)));
+        app.mode = Mode::Normal;
+
+        app.dispatch(Action::ContextMenu);
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::Normal));
+
+        app.dispatch(Action::ContextMenu);
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::Normal));
+
+        if let Some(editor) = app.editor.as_mut() {
+            editor.selected = alpha;
+        }
+        app.dispatch(Action::ContextMenu);
+        render(&mut app, 120, 36);
+        let row = hit_point(&app, UiHit::Row(4)).unwrap();
+        click(&mut app, row.0, row.1);
+        assert!(app.editor.as_ref().unwrap().map.node_count() >= 8);
+    }
+
+    #[test]
+    fn move_overlay_keyboard_and_mouse_move_nodes() {
+        let (mut app, _dir, root, alpha, _auth) = rich_app();
+        if let Some(editor) = app.editor.as_mut() {
+            editor.selected = alpha;
+        }
+        app.dispatch(Action::MoveNode);
+        assert!(matches!(app.mode, Mode::MoveMove(_)));
+        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        render(&mut app, 120, 36);
+        let cancel = hit_point(&app, UiHit::Button(Button::Cancel)).unwrap();
+        click(&mut app, cancel.0, cancel.1);
+        assert!(matches!(app.mode, Mode::Normal));
+
+        app.dispatch(Action::MoveNode);
+        render(&mut app, 120, 36);
+        let destination = hit_point(&app, UiHit::Node(root, None)).unwrap();
+        click(&mut app, destination.0, destination.1);
+        let confirm = hit_point(&app, UiHit::Button(Button::Confirm)).unwrap();
+        click(&mut app, confirm.0, confirm.1);
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.editor.as_ref().unwrap().map.parent(alpha), Some(root));
+    }
+
+    #[test]
+    fn settings_keys_adjust_every_field_and_save() {
+        let (mut app, _dir) = test_app();
+        app.dispatch(Action::Settings);
+        let mode = std::mem::replace(&mut app.mode, Mode::Normal);
+        let Mode::Settings(mut state) = mode else {
+            panic!("settings expected");
+        };
+        for field in SettingField::ALL {
+            state.field = field;
+            app.handle_settings_key(
+                &mut state,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            );
+            app.handle_settings_key(&mut state, KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+            app.handle_settings_key(
+                &mut state,
+                KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            );
+            app.handle_settings_key(&mut state, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+            app.handle_settings_key(
+                &mut state,
+                KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE),
+            );
+        }
+        state.field = SettingField::Save;
+        assert!(!app.handle_settings_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+        ));
+        app.mode = Mode::Settings(SettingsState {
+            config: Config::default(),
+            field: SettingField::Cancel,
+            error: None,
+        });
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn prompt_submissions_handle_success_and_failure_for_every_kind() {
+        let (mut app, _dir, _root, _alpha, _auth) = rich_app();
+        let cases = [
+            (PromptKind::NewMap, "Another map"),
+            (PromptKind::RenameMap, "Renamed map"),
+            (PromptKind::MapDescription, "Map notes"),
+        ];
+        for (kind, text) in cases {
+            let state = PromptState::single(kind, text, false);
+            app.submit_prompt(&state).unwrap();
+        }
+        let selected = app.editor.as_ref().unwrap().selected;
+        let node_title =
+            PromptState::single(PromptKind::NodeTitle(selected), "Renamed node", false);
+        app.submit_prompt(&node_title).unwrap();
+        let depth = PromptState::single(PromptKind::ExpandDepth, "1", false);
+        app.submit_prompt(&depth).unwrap();
+        let mut failing = PromptState::single(PromptKind::NewMap, "", false);
+        assert!(app.submit_prompt(&failing).is_err());
+        failing = PromptState::single(PromptKind::NewMap, "Renamed map", false);
+        assert!(app.submit_prompt(&failing).is_err());
+        let invalid_depth = PromptState::single(PromptKind::ExpandDepth, "oops", false);
+        assert!(app.submit_prompt(&invalid_depth).is_err());
+        let bad_import = PromptState::single(PromptKind::ImportPath, "/missing/file.mm", false);
+        assert!(app.submit_prompt(&bad_import).is_err());
+    }
+
+    #[test]
+    fn keyboard_actions_cover_editor_and_home_commands() {
+        let (mut app, _dir, _root, alpha, _auth) = rich_app();
+        if let Some(editor) = app.editor.as_mut() {
+            editor.selected = alpha;
+        }
+        let actions = [
+            Action::Help,
+            Action::Escape,
+            Action::Up,
+            Action::Down,
+            Action::Left,
+            Action::Right,
+            Action::AddChild,
+            Action::AddSibling,
+            Action::EditTitle,
+            Action::EditDescription,
+            Action::ToggleDescriptionPanel,
+            Action::Delete,
+            Action::Copy,
+            Action::Cut,
+            Action::Paste,
+            Action::MoveNode,
+            Action::ReorderUp,
+            Action::ReorderDown,
+            Action::Color,
+            Action::BranchColor,
+            Action::ToggleFold,
+            Action::FoldSubtree,
+            Action::UnfoldSubtree,
+            Action::FoldAll,
+            Action::UnfoldAll,
+            Action::ExpandDepthPrompt,
+            Action::Pan(Direction::Left),
+            Action::Pan(Direction::Right),
+            Action::Pan(Direction::Up),
+            Action::Pan(Direction::Down),
+            Action::DetailIn,
+            Action::DetailOut,
+            Action::Root,
+            Action::Center,
+            Action::Fit,
+            Action::Search,
+            Action::SearchNext,
+            Action::SearchPrevious,
+            Action::Undo,
+            Action::Redo,
+            Action::Theme,
+            Action::Settings,
+            Action::Export,
+            Action::Layout,
+            Action::Home,
+            Action::Save,
+            Action::ContextMenu,
+        ];
+        for action in actions {
+            app.mode = Mode::Normal;
+            app.dispatch(action);
+            render(&mut app, 120, 36);
+            app.mode = Mode::Normal;
+            if app.screen == Screen::Home {
+                app.open_map_id(
+                    app.home
+                        .selected_summary()
+                        .map(|summary| summary.id)
+                        .unwrap_or_default(),
+                );
+            }
+            if app.editor.is_none() {
+                let mut map = MindMap::new("Fallback");
+                app.store.save(&mut map).unwrap();
+                let id = map.id;
+                app.open_map_id(id);
+            }
+        }
+    }
+
+    #[test]
+    fn keyboard_dialogs_cover_navigation_and_editing_paths() {
+        let (mut app, _dir, _root, alpha, _auth) = rich_app();
+        let mut prompt = PromptState::single(PromptKind::NodeTitle(alpha), "abc def", false);
+        assert!(app.handle_prompt_key(
+            &mut prompt,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL)
+        ));
+        assert!(app.handle_prompt_key(
+            &mut prompt,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)
+        ));
+        assert!(app.handle_prompt_key(
+            &mut prompt,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL)
+        ));
+        assert!(app.handle_prompt_key(
+            &mut prompt,
+            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)
+        ));
+        assert!(app.handle_prompt_key(
+            &mut prompt,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)
+        ));
+        assert!(app.handle_prompt_key(
+            &mut prompt,
+            KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE)
+        ));
+        assert!(app.handle_prompt_key(
+            &mut prompt,
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)
+        ));
+        assert!(app.handle_prompt_key(
+            &mut prompt,
+            KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE)
+        ));
+        assert!(app.handle_prompt_key(
+            &mut prompt,
+            KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT)
+        ));
+        assert!(app.handle_prompt_key(
+            &mut prompt,
+            KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT)
+        ));
+        assert!(app.handle_prompt_key(
+            &mut prompt,
+            KeyEvent::new(KeyCode::Home, KeyModifiers::NONE)
+        ));
+        assert!(app.handle_prompt_key(&mut prompt, KeyEvent::new(KeyCode::End, KeyModifiers::NONE)));
+        let mut multiline = PromptState::single(PromptKind::MapDescription, "one", true);
+        app.handle_prompt_key(
+            &mut multiline,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        app.handle_prompt_key(
+            &mut multiline,
+            KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+        );
+        app.handle_prompt_key(
+            &mut multiline,
+            KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+        );
+        app.handle_prompt_key(
+            &mut multiline,
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+        );
+        app.handle_prompt_key(
+            &mut multiline,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+        );
+
+        let mut description = DescriptionState {
+            id: alpha,
+            title: "Alpha".into(),
+            input: TextArea::new("hello", true),
+            preview: false,
+            discard_armed: false,
+            original: "old".into(),
+        };
+        assert!(app.handle_description_key(
+            &mut description,
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)
+        ));
+        assert!(app.handle_description_key(
+            &mut description,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)
+        ));
+        assert!(app.handle_description_key(
+            &mut description,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)
+        ));
+        assert!(!app.handle_description_key(
+            &mut description,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)
+        ));
+        assert!(!app.handle_description_key(
+            &mut description,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)
+        ));
+
+        let mut color =
+            ColorPickerState::new(ColorTarget::Node(alpha), ColorSlot::Foreground, false);
+        for key in [
+            KeyCode::Tab,
+            KeyCode::BackTab,
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Enter,
+            KeyCode::Esc,
+        ] {
+            app.handle_color_key(&mut color, KeyEvent::new(key, KeyModifiers::NONE));
+        }
+        color.focus = ColorFocus::Custom;
+        color.index = ColorPickerState::CUSTOM_INDEX;
+        color.custom = TextArea::single_line("blue");
+        assert!(app.apply_color(&color));
+        color.custom = TextArea::single_line("not-a-color");
+        assert!(!app.apply_color(&color));
+
+        let mut export = ExportState::new(
+            ExportFormat::Svg,
+            _dir.path().join("keys.svg"),
+            "Rich".into(),
+        );
+        for key in [
+            KeyCode::Tab,
+            KeyCode::BackTab,
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::Enter,
+        ] {
+            app.handle_export_key(&mut export, KeyEvent::new(key, KeyModifiers::NONE));
+        }
+        export.field = ExportField::Path;
+        app.handle_export_key(
+            &mut export,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+        );
+        export.field = ExportField::Export;
+        assert!(!app.handle_export_key(
+            &mut export,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+        ));
+        export.field = ExportField::Cancel;
+        assert!(!app.handle_export_key(
+            &mut export,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+        ));
+        export.path = TextArea::single_line("");
+        export.field = ExportField::Export;
+        assert!(app.handle_export_key(
+            &mut export,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+        ));
+
+        let mut theme = ThemePickerState {
+            names: Theme::all_names()
+                .iter()
+                .map(|name| name.to_string())
+                .collect(),
+            index: 0,
+        };
+        app.handle_theme_key(
+            &mut theme,
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+        );
+        app.handle_theme_key(
+            &mut theme,
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE),
+        );
+        app.handle_theme_key(
+            &mut theme,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        app.handle_theme_key(&mut theme, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        let mut help = HelpState::new();
+        for key in [
+            KeyCode::Char('m'),
+            KeyCode::Tab,
+            KeyCode::Down,
+            KeyCode::Up,
+            KeyCode::PageDown,
+            KeyCode::PageUp,
+            KeyCode::Char('/'),
+            KeyCode::Esc,
+        ] {
+            app.handle_help_key(&mut help, KeyEvent::new(key, KeyModifiers::NONE));
+        }
+
+        let mut confirm = ConfirmState {
+            kind: ConfirmKind::DeleteNode(alpha),
+            yes: true,
+            message: "Delete?".into(),
+        };
+        for key in [
+            KeyCode::Left,
+            KeyCode::Tab,
+            KeyCode::Char('y'),
+            KeyCode::Char('n'),
+        ] {
+            app.handle_confirm_key(&mut confirm, KeyEvent::new(key, KeyModifiers::NONE));
+            confirm.kind = ConfirmKind::DeleteNode(alpha);
+        }
+        app.handle_confirm_key(
+            &mut confirm,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
     }
 }
