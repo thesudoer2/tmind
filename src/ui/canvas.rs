@@ -692,6 +692,21 @@ pub fn render(
             selected,
         );
 
+        if editor.marked.contains(id) {
+            if let Some((x, y)) = editor
+                .viewport
+                .canvas_to_screen(node.rect.x + 2, node.rect.y)
+            {
+                let cell = (canvas.x + x, canvas.y + y);
+                if canvas.contains(cell.into()) {
+                    let (ink, bg) = theme.focus_colors();
+                    buf[cell]
+                        .set_symbol("✓")
+                        .set_style(Style::default().fg(ink).bg(bg));
+                }
+            }
+        }
+
         // Record hit regions in screen coordinates.
         if let Some(rect) = editor.viewport.rect_to_screen(&node.rect) {
             let screen = Rect {

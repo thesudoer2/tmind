@@ -40,6 +40,11 @@ pub fn entries(app: &App) -> Vec<HelpEntry> {
             "Open the context menu for the selection or cursor",
             "Global",
         ),
+        (
+            "Ctrl+click",
+            "Add or remove a node from the color selection",
+            "Mouse",
+        ),
         ("Mouse click", "Select a map or node", "Mouse"),
         (
             "Mouse double-click",

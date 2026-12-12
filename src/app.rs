@@ -7,7 +7,7 @@
 use crate::commands::{
     create_child, create_sibling, delete_node, duplicate_node, edit_description, edit_title,
     expand_to_depth, history, move_node, paste_subtree, reorder_sibling, reveal_ancestors,
-    set_all_folded, set_collapsed_branch, set_color, toggle_fold, ColorSlot, EditCommand,
+    set_all_folded, set_collapsed_branch, set_colors, toggle_fold, ColorSlot, EditCommand,
 };
 use crate::config::{Config, Paths};
 use crate::domain::{MindMap, NodeColor, SearchHit, SubtreeSnapshot};
@@ -32,6 +32,7 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -221,6 +222,7 @@ fn created_at(entry: &MapEntry) -> chrono::DateTime<chrono::Utc> {
 pub struct EditorState {
     pub map: MindMap,
     pub selected: Uuid,
+    pub marked: BTreeSet<Uuid>,
     pub viewport: Viewport,
     pub history: history::History,
     pub layout: crate::layout::Layout,
@@ -248,6 +250,7 @@ impl EditorState {
         Self {
             map,
             selected,
+            marked: BTreeSet::new(),
             viewport: Viewport::default(),
             history: history::History::new(config.history_limit.max(1)),
             layout: crate::layout::Layout::default(),
@@ -270,7 +273,14 @@ impl EditorState {
         }
     }
 
+    fn toggle_mark(&mut self) {
+        if !self.marked.remove(&self.selected) {
+            self.marked.insert(self.selected);
+        }
+    }
+
     pub fn refresh_layout(&mut self, config: &Config) {
+        self.marked.retain(|id| self.map.contains(*id));
         let sizer = TerminalSizer::from_config(config, self.detail);
         self.layout = crate::layout::compute_layout(&self.map, self.map.layout, &sizer);
         self.layout_dirty = false;
@@ -1156,6 +1166,10 @@ impl App {
                 self.pending_sequence.clear();
                 if self.screen == Screen::Editor {
                     if let Some(editor) = self.editor.as_mut() {
+                        if !editor.marked.is_empty() {
+                            editor.marked.clear();
+                            return;
+                        }
                         if !editor.search_query.is_empty() {
                             editor.search_query.clear();
                             editor.search_hits.clear();
@@ -1293,6 +1307,11 @@ impl App {
             Action::MoveNode => self.begin_move(),
             Action::ReorderUp => self.reorder_selected(-1),
             Action::ReorderDown => self.reorder_selected(1),
+            Action::ToggleMark => {
+                if let Some(editor) = self.editor.as_mut() {
+                    editor.toggle_mark();
+                }
+            }
             Action::Color => self.open_node_color_picker(false),
             Action::BranchColor => self.open_node_color_picker(true),
             Action::ToggleFold => self.toggle_selected_fold(),
@@ -1822,7 +1841,12 @@ impl App {
                     let Some(editor) = self.editor.as_ref() else {
                         return false;
                     };
-                    set_color(&editor.map, id, state.slot, color, state.branch)
+                    let roots = if editor.marked.is_empty() {
+                        vec![id]
+                    } else {
+                        editor.marked.iter().copied().collect()
+                    };
+                    set_colors(&editor.map, roots, state.slot, color, state.branch)
                 };
                 match commands {
                     Ok(commands) => {
@@ -1840,7 +1864,7 @@ impl App {
                             self.info(if state.branch {
                                 "Branch colors updated"
                             } else {
-                                "Node color updated"
+                                "Node colors updated"
                             });
                         }
                         true
@@ -3075,7 +3099,8 @@ impl App {
                     "Move sibling down",
                     node.is_some() && !is_root,
                 );
-                push(Action::Color, "Node color…", node.is_some());
+                push(Action::ToggleMark, "Mark / unmark node", node.is_some());
+                push(Action::Color, "Color selection…", node.is_some());
                 push(Action::BranchColor, "Branch color…", node.is_some());
                 push(Action::ToggleFold, "Fold / unfold", has_children);
                 push(Action::Center, "Center on node", node.is_some());
@@ -3454,9 +3479,22 @@ impl App {
                 let double = self.click.register(&event);
                 match hit {
                     Some(UiHit::Node(id, indicator)) => {
+                        let additive = event.modifiers.contains(KeyModifiers::CONTROL);
                         if let Some(editor) = self.editor.as_mut() {
+                            if additive && editor.marked.is_empty() && id != editor.selected {
+                                editor.marked.insert(editor.selected);
+                            } else if !additive && !editor.marked.contains(&id) {
+                                editor.marked.clear();
+                            }
                             editor.selected = id;
                             editor.description_scroll = 0;
+                        }
+                        if additive {
+                            self.click.reset();
+                            self.node_drag = None;
+                            self.dispatch(Action::ToggleMark);
+                            self.sync_editor_layout();
+                            return true;
                         }
                         match indicator {
                             Some(NodeIndicator::Fold) => {
@@ -4378,6 +4416,105 @@ mod tests {
         click(&mut app, row.0, row.1);
         click(&mut app, row.0, row.1);
         assert_eq!(app.screen, Screen::Editor);
+    }
+
+    #[test]
+    fn marked_nodes_receive_one_undoable_color_edit_with_keyboard_or_mouse() {
+        let (mut app, _dir, root, alpha, auth) = rich_app();
+        app.editor.as_mut().unwrap().selected = root;
+        render(&mut app, 120, 36);
+        let (column, row) = hit_point(&app, UiHit::Node(alpha, None)).unwrap();
+        let event = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::CONTROL,
+        };
+        app.handle_mouse(event);
+        let editor = app.editor.as_ref().unwrap();
+        assert_eq!(editor.marked, BTreeSet::from([root, alpha]));
+        assert_eq!(editor.selected, alpha);
+        assert!(app.node_drag.is_none());
+        app.handle_mouse(event);
+        assert_eq!(app.editor.as_ref().unwrap().marked, BTreeSet::from([root]));
+        app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+        assert_eq!(
+            app.editor.as_ref().unwrap().marked,
+            BTreeSet::from([root, alpha])
+        );
+        app.editor.as_mut().unwrap().selected = auth;
+        app.dispatch(Action::Color);
+        render(&mut app, 100, 30);
+        let Mode::ColorPicker(mut picker) = std::mem::replace(&mut app.mode, Mode::Normal) else {
+            panic!("color picker")
+        };
+        picker.slot = ColorSlot::Border;
+        picker.index = ColorPickerState::CUSTOM_INDEX;
+        picker.custom = TextArea::single_line("#123abc");
+        let before = app.editor.as_ref().unwrap().map.nodes.clone();
+        let count = app.editor.as_ref().unwrap().history.undo_len();
+        assert!(app.apply_color(&picker));
+        let editor = app.editor.as_ref().unwrap();
+        assert_eq!(editor.history.undo_len(), count + 1);
+        for id in [root, alpha] {
+            assert_eq!(
+                editor.map.node(id).unwrap().style.border,
+                NodeColor::parse("#123abc")
+            );
+        }
+        assert_eq!(editor.map.node(auth).unwrap().style, before[&auth].style);
+        assert_eq!(editor.selected, auth);
+        app.dispatch(Action::Undo);
+        assert_eq!(app.editor.as_ref().unwrap().map.nodes, before);
+        app.dispatch(Action::Redo);
+        assert_eq!(
+            app.editor
+                .as_ref()
+                .unwrap()
+                .map
+                .node(root)
+                .unwrap()
+                .style
+                .border,
+            NodeColor::parse("#123abc")
+        );
+        app.dispatch(Action::Escape);
+        assert!(app.editor.as_ref().unwrap().marked.is_empty());
+    }
+
+    #[test]
+    fn overlapping_marked_branches_are_colored_once_and_deleted_marks_are_pruned() {
+        let (mut app, _dir, root, alpha, auth) = rich_app();
+        let editor = app.editor.as_mut().unwrap();
+        let before = editor.map.nodes.clone();
+        editor.marked.extend([root, alpha, auth]);
+        let edits = set_colors(
+            &editor.map,
+            editor.marked.iter().copied(),
+            ColorSlot::Background,
+            NodeColor::parse("#902233"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(edits.len(), before.len());
+        let mut picker =
+            ColorPickerState::new(ColorTarget::Node(alpha), ColorSlot::Background, true);
+        picker.index = ColorPickerState::CUSTOM_INDEX;
+        picker.custom = TextArea::single_line("#902233");
+        assert!(app.apply_color(&picker));
+        assert!(app
+            .editor
+            .as_ref()
+            .unwrap()
+            .map
+            .nodes
+            .values()
+            .all(|n| n.style.background == NodeColor::parse("#902233")));
+        app.dispatch(Action::Undo);
+        assert_eq!(app.editor.as_ref().unwrap().map.nodes, before);
+        app.editor.as_mut().unwrap().selected = alpha;
+        app.dispatch(Action::Cut);
+        assert_eq!(app.editor.as_ref().unwrap().marked, BTreeSet::from([root]));
     }
 
     #[test]

@@ -426,6 +426,9 @@ fn draw_status(app: &App, frame: &mut Frame, area: Rect) {
         return;
     }
     let mut pieces: Vec<String> = Vec::new();
+    if !editor.marked.is_empty() {
+        pieces.push(format!("{} marked", editor.marked.len()));
+    }
     if !editor.search_query.is_empty() {
         let hit = editor
             .search_hits
@@ -495,11 +498,12 @@ fn draw_footer(app: &App, frame: &mut Frame, area: Rect) {
     );
     let keymap = &app.keymaps.editor;
     let hint = format!(
-        "{} child · {} sibling · {} edit · {} notes · {} delete · {} fold · {} color · {} undo · {} search · {} help · {} home",
+        "{} child · {} sibling · {} edit · {} notes · {} mark · {} delete · {} fold · {} color · {} undo · {} search · {} help · {} home",
         keymap.label_for(Action::AddChild),
         keymap.label_for(Action::AddSibling),
         keymap.label_for(Action::EditTitle),
         keymap.label_for(Action::EditDescription),
+        keymap.label_for(Action::ToggleMark),
         keymap.label_for(Action::Delete),
         keymap.label_for(Action::ToggleFold),
         keymap.label_for(Action::Color),

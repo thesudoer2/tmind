@@ -547,6 +547,16 @@ fn color_picker(
         return None;
     }
     let target = match state.target {
+        crate::app::ColorTarget::Node(_)
+            if app.editor.as_ref().is_some_and(|e| !e.marked.is_empty()) =>
+        {
+            let count = app.editor.as_ref().map_or(0, |e| e.marked.len());
+            if state.branch {
+                format!("{count} marked · include descendants")
+            } else {
+                format!("{count} marked · nodes only")
+            }
+        }
         crate::app::ColorTarget::Node(id) => app
             .editor
             .as_ref()

@@ -510,14 +510,28 @@ pub fn set_color(
     color: Option<NodeColor>,
     branch: bool,
 ) -> Result<Vec<EditCommand>> {
-    let ids = if branch {
-        map.subtree_ids(id)?
-    } else {
-        vec![id]
-    };
+    set_colors(map, [id], slot, color, branch)
+}
+
+/// Build a single undoable edit for a set of nodes or the union of their branches.
+pub fn set_colors(
+    map: &MindMap,
+    roots: impl IntoIterator<Item = Uuid>,
+    slot: ColorSlot,
+    color: Option<NodeColor>,
+    branch: bool,
+) -> Result<Vec<EditCommand>> {
+    let mut pending: Vec<_> = roots.into_iter().collect();
+    let mut visited = HashSet::new();
     let mut commands = Vec::new();
-    for node_id in ids {
+    while let Some(node_id) = pending.pop() {
+        if !visited.insert(node_id) {
+            continue;
+        }
         let node = map.node(node_id)?;
+        if branch {
+            pending.extend(node.children.iter().rev().copied());
+        }
         let mut after = node.style.clone();
         match slot {
             ColorSlot::Foreground => {
