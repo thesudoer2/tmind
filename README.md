@@ -43,23 +43,32 @@ recovery.
 
 ## Installation
 
-### Requirements
+### Debian and Ubuntu (x86-64)
 
-- Rust 1.89 or newer to build the locked dependencies. The release was tested with Rust 1.91.1.
-- Linux (Ubuntu is the primary target); any terminal supported by crossterm
-  should work. A Unicode font and a terminal with box-drawing glyphs are
-  recommended.
-
-### Run the packaged Linux build
-
-The release ZIP includes a static executable for x86-64 Linux. From the
-extracted `tmind` directory, launch it with:
+Download [tmind_0.1.0_amd64.deb](https://github.com/thesudoer2/tmind/releases/download/v0.1.0/tmind_0.1.0_amd64.deb)
+and run these commands from the download directory.
 
 ```bash
-./bin/tmind
+sudo apt install ./tmind_0.1.0_amd64.deb
+tmind
 ```
 
+### Portable Linux binary (x86-64)
+
+Download [tmind-0.1.0-linux-x86_64.tar.gz](https://github.com/thesudoer2/tmind/releases/download/v0.1.0/tmind-0.1.0-linux-x86_64.tar.gz).
+The archive contains a statically linked executable that runs directly after extraction.
+
+```bash
+tar -xzf tmind-0.1.0-linux-x86_64.tar.gz
+./tmind-0.1.0-linux-x86_64/bin/tmind
+```
+
+Both downloads work without Rust. Use a terminal with a Unicode font that
+supports box-drawing glyphs.
+
 ### Build from source
+
+Building the locked dependencies requires Rust 1.89 or newer.
 
 ```bash
 cd tmind
