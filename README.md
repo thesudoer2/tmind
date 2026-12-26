@@ -45,22 +45,22 @@ recovery.
 
 ### Debian and Ubuntu (x86-64)
 
-Download [tmind_0.1.0_amd64.deb](https://github.com/thesudoer2/tmind/releases/download/v0.1.0/tmind_0.1.0_amd64.deb)
-and run these commands from the download directory.
+Download the `amd64.deb` package from the [latest release](https://github.com/thesudoer2/tmind/releases/latest).
+Run these commands from the download directory, using the version you downloaded.
 
 ```bash
-sudo apt install ./tmind_0.1.0_amd64.deb
+sudo apt install ./tmind_0.2.0_amd64.deb
 tmind
 ```
 
 ### Portable Linux binary (x86-64)
 
-Download [tmind-0.1.0-linux-x86_64.tar.gz](https://github.com/thesudoer2/tmind/releases/download/v0.1.0/tmind-0.1.0-linux-x86_64.tar.gz).
+Download the `linux-x86_64.tar.gz` archive from the [latest release](https://github.com/thesudoer2/tmind/releases/latest).
 The archive contains a statically linked executable that runs directly after extraction.
 
 ```bash
-tar -xzf tmind-0.1.0-linux-x86_64.tar.gz
-./tmind-0.1.0-linux-x86_64/bin/tmind
+tar -xzf tmind-0.2.0-linux-x86_64.tar.gz
+./tmind-0.2.0-linux-x86_64/bin/tmind
 ```
 
 Both downloads work without Rust. Use a terminal with a Unicode font that
