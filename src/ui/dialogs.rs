@@ -7,6 +7,7 @@ use crate::app::{
     SettingField, SettingsState, ThemePickerState,
 };
 use crate::domain::{NamedColor, NodeColor, Rgb};
+use crate::import::suggestions::Suggestions;
 use crate::text::{display_width, truncate_to_width, wrap_text};
 use crate::themes::{Theme, UiTheme};
 use crate::ui::help;
@@ -129,6 +130,9 @@ fn prompt(
     hits: &mut Vec<(Rect, UiHit)>,
 ) -> Option<(u16, u16)> {
     let theme = &app.ui_theme;
+    if let Some(files) = &state.suggestions {
+        return import_prompt(frame, area, state, files, theme, hits);
+    }
     let multiline = state.multiline();
     let height = if multiline { 17 } else { 9 };
     let rect = dialog_rect(area, 78, height);
@@ -216,6 +220,76 @@ fn prompt(
             height: 1,
         },
         "OK",
+        "Cancel",
+        theme,
+        hits,
+        true,
+    );
+    cursor
+}
+
+fn import_prompt(
+    frame: &mut Frame,
+    area: Rect,
+    state: &PromptState,
+    files: &Suggestions,
+    theme: &UiTheme,
+    hits: &mut Vec<(Rect, UiHit)>,
+) -> Option<(u16, u16)> {
+    let rect = centered(area, 84, 19);
+    panel(frame, rect, state.title(), theme, true);
+    let width = rect.width.saturating_sub(4);
+    if rect.height < 3 || width == 0 {
+        return None;
+    }
+    let row = |offset| Rect::new(rect.x + 2, rect.y + offset, width, 1);
+    let cursor = single_line_input(frame, row(1), &state.input, true, theme, "");
+    if rect.height < 6 {
+        return cursor;
+    }
+    label(frame, row(2), state.hint(), theme);
+    let limit = usize::from(rect.height.saturating_sub(6));
+    let start = files
+        .selected
+        .unwrap_or(0)
+        .saturating_add(1)
+        .saturating_sub(limit);
+    for index in start..(start + limit).min(files.len()) {
+        let name = files.name(index)?;
+        let line = row(3 + (index - start) as u16);
+        let selected = files.selected == Some(index);
+        let style = if selected {
+            Style::default()
+                .fg(theme.on_selection)
+                .bg(theme.selection_bg)
+        } else if name.ends_with('/') {
+            Style::default().fg(theme.accent).bg(theme.surface)
+        } else {
+            panel_style(theme)
+        };
+        let marker = if selected { "›" } else { " " };
+        let text = crate::text::pad_to_width(&format!("{marker} {name}"), width as usize);
+        put_text(frame.buffer_mut(), line, line.x, line.y, &text, style);
+        record(hits, line, UiHit::Row(index));
+    }
+    let status = row(rect.height - 3);
+    if let Some(error) = state.error.as_ref().or(files.error.as_ref()) {
+        error_line(frame, status, status.y, error, theme);
+    } else if files.len() == 0 {
+        label(frame, status, "No matching files or folders", theme);
+    } else if limit > 0 {
+        let count = format!(
+            "{}–{} of {}",
+            start + 1,
+            (start + limit).min(files.len()),
+            files.len()
+        );
+        label(frame, status, &count, theme);
+    }
+    buttons_row(
+        frame,
+        row(rect.height - 2),
+        "Open",
         "Cancel",
         theme,
         hits,

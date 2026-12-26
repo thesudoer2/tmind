@@ -431,7 +431,10 @@ impl TextArea {
     pub fn single_line_window(&self, width: usize) -> (String, usize) {
         let width = width.max(1);
         let cursor_col = display_width(&self.text[..self.cursor]);
-        let start_col = self.scroll_col.min(cursor_col);
+        let start_col = self
+            .scroll_col
+            .min(cursor_col)
+            .max(cursor_col.saturating_sub(width));
         let mut prefix_width = 0usize;
         let mut start = 0usize;
         for (index, grapheme) in self.text.grapheme_indices(true) {

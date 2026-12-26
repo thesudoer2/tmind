@@ -18,6 +18,7 @@ use crate::export::{
     ExportSettings, SvgScope,
 };
 use crate::import;
+use crate::import::suggestions::{self, Suggestions};
 use crate::input::keyboard::{resolve_sequence, SequenceResult};
 use crate::input::{
     keymap::{Action, KeyCombo, KeyContext, Keymaps},
@@ -357,15 +358,37 @@ pub struct PromptState {
     pub input: TextArea,
     pub error: Option<String>,
     pub original_query: String,
+    pub(crate) suggestions: Option<Box<Suggestions>>,
 }
 
 impl PromptState {
     pub fn single(kind: PromptKind, text: impl Into<String>, multiline: bool) -> Self {
-        Self {
+        let mut state = Self {
             kind,
             input: TextArea::new(text, multiline),
             error: None,
             original_query: String::new(),
+            suggestions: (kind == PromptKind::ImportPath).then(Box::default),
+        };
+        state.update_suggestions();
+        state
+    }
+
+    fn update_suggestions(&mut self) {
+        if let Some(files) = &mut self.suggestions {
+            files.update(&self.input.text);
+        }
+    }
+
+    fn complete_path(&mut self, index: usize) {
+        if let Some(path) = self
+            .suggestions
+            .as_ref()
+            .and_then(|files| files.complete(index))
+        {
+            self.input.set_text(path);
+            self.error = None;
+            self.update_suggestions();
         }
     }
 
@@ -392,7 +415,9 @@ impl PromptState {
             PromptKind::EditorSearch => {
                 "Searches titles and notes. Enter jumps to the first match; F3/Shift+F3 cycles."
             }
-            PromptKind::ImportPath => "Path to a .json, .md or FreeMind .mm file.",
+            PromptKind::ImportPath => {
+                "Type a path or part of a name. ↑↓ select · Tab complete · Enter open · Esc cancel"
+            }
             PromptKind::ExpandDepth => "0 folds root children, 1 exposes level 1, and so on.",
         }
     }
@@ -1090,6 +1115,7 @@ impl App {
             Mode::Prompt(state) => {
                 state.input.insert_str(&text);
                 state.error = None;
+                state.update_suggestions();
                 true
             }
             Mode::Description(state) if !state.preview => {
@@ -1408,12 +1434,21 @@ impl App {
             key.code == KeyCode::Enter
         };
         if submit {
-            match self.submit_prompt(state) {
-                Ok(close) => return !close,
-                Err(err) => {
-                    state.error = Some(err.to_string());
+            return self.try_submit_prompt(state);
+        }
+        if let Some(files) = &mut state.suggestions {
+            match key.code {
+                KeyCode::Up | KeyCode::Down => {
+                    files.step(key.code == KeyCode::Down);
+                    state.error = None;
                     return true;
                 }
+                KeyCode::Tab => {
+                    let index = files.selected.unwrap_or(0);
+                    state.complete_path(index);
+                    return true;
+                }
+                _ => {}
             }
         }
         let width = self.prompt_text_width();
@@ -1431,6 +1466,7 @@ impl App {
         );
         if handled {
             state.error = None;
+            state.update_suggestions();
             if matches!(state.kind, PromptKind::HomeSearch) {
                 self.home.query = state.input.text.clone();
                 self.home.rebuild();
@@ -1461,6 +1497,31 @@ impl App {
         }
         self.pending_sequence.clear();
         self.mode = Mode::Normal;
+    }
+
+    /// Return true while the prompt should remain open.
+    fn try_submit_prompt(&mut self, state: &mut PromptState) -> bool {
+        if let Some(files) = &state.suggestions {
+            if let Some(index) = files.selected {
+                state.complete_path(index);
+            }
+            let path = &state.input.text;
+            if suggestions::resolve(path).is_dir() {
+                if !path.ends_with('/') {
+                    state.input.set_text(format!("{path}/"));
+                }
+                state.error = None;
+                state.update_suggestions();
+                return true;
+            }
+        }
+        match self.submit_prompt(state) {
+            Ok(close) => !close,
+            Err(err) => {
+                state.error = Some(err.to_string());
+                true
+            }
+        }
     }
 
     fn submit_prompt(&mut self, state: &PromptState) -> Result<bool> {
@@ -1583,7 +1644,12 @@ impl App {
     }
 
     fn import_path(&mut self, path: &str) -> Result<bool> {
-        let path = PathBuf::from(path.trim());
+        let literal = suggestions::resolve(path);
+        let path = if literal.is_file() {
+            literal
+        } else {
+            suggestions::resolve(path.trim())
+        };
         if path.as_os_str().is_empty() {
             return Err(AppError::invalid("enter a file path"));
         }
@@ -3133,6 +3199,20 @@ impl App {
             Mode::Normal => self.handle_normal_mouse(event),
             Mode::ContextMenu(_) => self.handle_context_mouse(event),
             Mode::MoveMove(_) => self.handle_move_mouse(event),
+            Mode::Prompt(state)
+                if state.suggestions.is_some()
+                    && matches!(
+                        event.kind,
+                        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                    ) =>
+            {
+                let code = if event.kind == MouseEventKind::ScrollDown {
+                    KeyCode::Down
+                } else {
+                    KeyCode::Up
+                };
+                self.handle_key(KeyEvent::new(code, KeyModifiers::NONE))
+            }
             Mode::Prompt(_) | Mode::Export(_) | Mode::Help(_) => {
                 self.handle_dialog_mouse(event);
                 true
@@ -3170,16 +3250,7 @@ impl App {
     fn dispatch_dialog_action(&mut self, action: Action) {
         match (&self.mode, action) {
             (Mode::Prompt(_), Action::Save | Action::Open) => {
-                if let Mode::Prompt(state) = std::mem::replace(&mut self.mode, Mode::Normal) {
-                    match self.submit_prompt(&state) {
-                        Ok(_) => {}
-                        Err(err) => {
-                            let mut state = state;
-                            state.error = Some(err.to_string());
-                            self.mode = Mode::Prompt(state);
-                        }
-                    }
-                }
+                self.activate_dialog_button(true);
             }
             (Mode::Description(_), Action::Save) => {
                 if let Mode::Description(state) = std::mem::replace(&mut self.mode, Mode::Normal) {
@@ -3219,11 +3290,9 @@ impl App {
                     self.cancel_confirm();
                 }
             }
-            Mode::Prompt(state) => {
+            Mode::Prompt(mut state) => {
                 if confirm {
-                    if let Err(err) = self.submit_prompt(&state) {
-                        let mut state = state;
-                        state.error = Some(err.to_string());
+                    if self.try_submit_prompt(&mut state) {
                         self.mode = Mode::Prompt(state);
                     }
                 } else {
@@ -3349,7 +3418,10 @@ impl App {
                 }
                 self.mode = Mode::Export(state);
             }
-            Mode::Prompt(state) => self.mode = Mode::Prompt(state),
+            Mode::Prompt(mut state) => {
+                state.complete_path(index);
+                self.mode = Mode::Prompt(state);
+            }
             Mode::Description(state) => self.mode = Mode::Description(state),
             Mode::Confirm(state) => self.mode = Mode::Confirm(state),
             Mode::ContextMenu(state) => self.mode = Mode::ContextMenu(state),
@@ -3946,6 +4018,61 @@ mod tests {
             .rev()
             .find(|(_, hit)| *hit == wanted)
             .map(|(rect, _)| (rect.x + rect.width / 2, rect.y))
+    }
+
+    #[test]
+    fn import_prompt_completes_fuzzy_paths_and_opens_files() {
+        let (mut app, dir) = test_app();
+        let folder = dir.path().join("Project Notes");
+        std::fs::create_dir(&folder).unwrap();
+        let file = folder.join("Roadmap 2026.MD");
+        std::fs::write(&file, "# Roadmap\n\n- Review").unwrap();
+        std::fs::write(folder.join("ignore.png"), "").unwrap();
+        app.handle_key(key(KeyCode::Char('i')));
+        app.handle_paste(format!("{}/pnt", dir.path().display()));
+        app.handle_key(key(KeyCode::Tab));
+        let Mode::Prompt(prompt) = &app.mode else {
+            panic!("import prompt")
+        };
+        assert_eq!(prompt.input.text, format!("{}/", folder.display()));
+        assert_eq!(prompt.suggestions.as_ref().unwrap().len(), 1);
+        for ch in "rd26".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        app.handle_key(key(KeyCode::Down));
+        render(&mut app, 80, 24);
+        assert!(hit_point(&app, UiHit::Row(0)).is_some());
+        app.handle_key(key(KeyCode::Enter));
+        let editor = app.editor.as_ref().unwrap();
+        assert_eq!(editor.map.name, "Roadmap");
+        assert_eq!(editor.map.node_count(), 2);
+    }
+
+    #[test]
+    fn import_prompt_handles_mouse_selection_and_missing_files() {
+        let (mut app, dir) = test_app();
+        let file = dir.path().join("こんにちは.md");
+        std::fs::write(&file, "# Welcome").unwrap();
+        app.dispatch(Action::Import);
+        app.handle_paste(format!("{}/missing.md", dir.path().display()));
+        app.handle_key(key(KeyCode::Enter));
+        let Mode::Prompt(prompt) = &app.mode else {
+            panic!("import prompt")
+        };
+        assert!(prompt.error.is_some());
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        app.handle_paste(format!("{}/こち", dir.path().display()));
+        render(&mut app, 80, 24);
+        let row = hit_point(&app, UiHit::Row(0)).unwrap();
+        click(&mut app, row.0, row.1);
+        let Mode::Prompt(prompt) = &app.mode else {
+            panic!("import prompt")
+        };
+        assert_eq!(prompt.input.text, file.to_str().unwrap());
+        render(&mut app, 80, 24);
+        let open = hit_point(&app, UiHit::Button(Button::Confirm)).unwrap();
+        click(&mut app, open.0, open.1);
+        assert_eq!(app.editor.as_ref().unwrap().map.name, "Welcome");
     }
 
     #[test]

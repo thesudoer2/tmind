@@ -9,6 +9,8 @@ use std::fs;
 use std::path::Path;
 use uuid::Uuid;
 
+pub(crate) mod suggestions;
+
 const MAX_NODES: usize = 200_000;
 const MAX_IMPORT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_DEPTH: usize = 512;
@@ -66,6 +68,9 @@ pub fn detect_format(path: &Path, contents: &str) -> Result<ImportFormat> {
 /// Read, parse, validate and assign fresh identifiers to an imported map.
 pub fn import_path(path: &Path) -> Result<MindMap> {
     let metadata = fs::metadata(path)?;
+    if !metadata.is_file() {
+        return Err(AppError::invalid("choose a regular file to import"));
+    }
     if metadata.len() > MAX_IMPORT_BYTES {
         return Err(AppError::invalid(format!(
             "import file is larger than {} MiB",

@@ -355,6 +355,13 @@ older files readable.
 
 ## Import and export
 
+Press `i` on the home page and type or paste a file path. The prompt lists
+folders and supported files in the current directory. Type part of a name
+to narrow the list, even if the letters are separated. Use `↑` and `↓` to
+choose a match, `Tab` to complete its path, and `Enter` to enter a folder or
+import a file. Clicking a row also completes the path. Use `~/` for your
+home directory and `../` to browse the parent directory.
+
 | Format | Import | Export | Notes |
 |---|---|---|---|
 | Native JSON | Yes | Yes | Lossless: hierarchy, notes, colors, folding, metadata. |
