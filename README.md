@@ -439,6 +439,26 @@ cargo install cargo-llvm-cov --locked
 cargo llvm-cov --locked --all-features --fail-under-lines 90 --fail-under-regions 90
 ```
 
+### GitHub Actions and releases
+
+The [workflow](.github/workflows/ci.yml) runs the checks on pull requests,
+pushes to `master`, version tags, and manual runs. After the checks pass,
+download the Debian package, portable archive, and `SHA256SUMS` from the
+`tmind-linux-x86_64` workflow artifact.
+
+Pushing a tag such as `v0.2.0` publishes those files as a GitHub release
+when the tag matches the version in `Cargo.toml`. To build the files locally,
+install the Rust musl target and documentation, then run the packaging script
+with Python 3 and `dpkg-deb` available.
+
+```bash
+rustup target add x86_64-unknown-linux-musl
+rustup component add rust-docs
+python3 scripts/package-linux.py
+cd target/release-assets
+sha256sum -c SHA256SUMS
+```
+
 ## Known limitations
 
 - Terminal cells are discrete; zooming is represented by detail levels,

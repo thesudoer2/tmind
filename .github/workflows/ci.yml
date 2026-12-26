@@ -1,0 +1,77 @@
+name: CI and release
+
+on:
+  push:
+    branches: [master]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: '1.97.1'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Rust and checks
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy,llvm-tools-preview
+          cargo install cargo-llvm-cov --version 0.9.4 --locked
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - run: cargo test --locked --all-features
+      - name: Require 90% line and region coverage
+        run: cargo llvm-cov --locked --all-features --summary-only --fail-under-lines 90 --fail-under-regions 90
+
+  package:
+    needs: checks
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Rust and the static Linux target
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rust-docs --target x86_64-unknown-linux-musl
+      - name: Build and verify Linux packages
+        shell: bash
+        run: |
+          args=()
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            args=(--tag "$GITHUB_REF_NAME")
+          fi
+          python3 scripts/package-linux.py "${args[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: tmind-linux-x86_64
+          path: target/release-assets/
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: tmind-linux-x86_64
+      - name: Verify the downloaded packages
+        run: sha256sum --check SHA256SUMS
+      - name: Publish the tagged release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "tmind $GITHUB_REF_NAME" --generate-notes \
+            "tmind_${GITHUB_REF_NAME#v}_amd64.deb" \
+            "tmind-${GITHUB_REF_NAME#v}-linux-x86_64.tar.gz" SHA256SUMS
