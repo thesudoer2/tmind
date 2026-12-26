@@ -290,9 +290,31 @@ impl EditorState {
             }
             self.center_pending = false;
         }
-        self.viewport.clamp_to_bounds(&self.layout.bounds, PAN_STEP);
+        self.reveal_selection();
+    }
+
+    fn reveal_selection(&mut self) {
         if let Some(node) = self.layout.get(self.selected) {
             self.viewport.ensure_visible(&node.rect, 2);
+        }
+    }
+
+    pub fn resize_canvas(&mut self, width: u16, height: u16) {
+        let view = &mut self.viewport;
+        if (view.width, view.height) == (width, height) {
+            return;
+        }
+        let was_visible = self
+            .layout
+            .get(self.selected)
+            .is_some_and(|node| view.content_rect().intersects(&node.rect));
+        view.pan(
+            (i32::from(view.width) - i32::from(width)) / 2,
+            (i32::from(view.height) - i32::from(height)) / 2,
+        );
+        view.set_size(width, height);
+        if was_visible {
+            self.reveal_selection();
         }
     }
 
@@ -894,8 +916,6 @@ impl App {
         if let Some(editor) = self.editor.as_mut() {
             if editor.layout_dirty || editor.layout.order.is_empty() {
                 editor.refresh_layout(config);
-            } else if let Some(node) = editor.layout.get(editor.selected) {
-                editor.viewport.ensure_visible(&node.rect, 2);
             }
         }
     }
@@ -1328,9 +1348,9 @@ impl App {
             Action::Root => {
                 if let Some(editor) = self.editor.as_mut() {
                     editor.selected = editor.map.root_id;
-                    editor.center_pending = true;
+                    editor.description_scroll = 0;
                 }
-                self.sync_editor_layout();
+                self.center_selected();
             }
             Action::Center => self.center_selected(),
             Action::Fit => self.fit_view(),
@@ -2750,15 +2770,15 @@ impl App {
         if let (Some(replacement), Some(editor)) = (replacement, self.editor.as_mut()) {
             editor.selected = replacement;
         }
+        if let Some(editor) = self.editor.as_mut() {
+            editor.reveal_selection();
+        }
     }
 
     fn pan(&mut self, direction: Direction) {
         let (dx, dy) = direction.delta();
         if let Some(editor) = self.editor.as_mut() {
             editor.viewport.pan(dx * PAN_STEP, dy * PAN_STEP);
-            editor
-                .viewport
-                .clamp_to_bounds(&editor.layout.bounds, PAN_STEP);
         }
     }
 
@@ -2783,9 +2803,6 @@ impl App {
             if let Some(node) = editor.layout.get(editor.selected) {
                 let rect = node.rect;
                 editor.viewport.center_on(&rect);
-                editor
-                    .viewport
-                    .clamp_to_bounds(&editor.layout.bounds, PAN_STEP);
             }
         }
     }
@@ -2835,9 +2852,6 @@ impl App {
             if let Some(node) = editor.layout.get(target.0) {
                 let rect = node.rect;
                 editor.viewport.center_on(&rect);
-                editor
-                    .viewport
-                    .clamp_to_bounds(&editor.layout.bounds, PAN_STEP);
             }
         }
         let label = self
@@ -3547,11 +3561,8 @@ impl App {
                     if let Some(editor) = self.editor.as_mut() {
                         let dx = i32::from(event.column) - i32::from(pan.start.0);
                         let dy = i32::from(event.row) - i32::from(pan.start.1);
-                        editor.viewport.x = pan.viewport.0 - dx;
-                        editor.viewport.y = pan.viewport.1 - dy;
-                        editor
-                            .viewport
-                            .clamp_to_bounds(&editor.layout.bounds, PAN_STEP);
+                        (editor.viewport.x, editor.viewport.y) = pan.viewport;
+                        editor.viewport.pan(-dx, -dy);
                     }
                 }
             }
@@ -3609,9 +3620,6 @@ impl App {
             return;
         };
         editor.viewport.pan(dx, dy);
-        editor
-            .viewport
-            .clamp_to_bounds(&editor.layout.bounds, PAN_STEP);
     }
 
     fn center_from_minimap(&mut self, x: u16, y: u16) {
@@ -3629,9 +3637,6 @@ impl App {
         let cy = bounds.y as f32 + fy * bounds.h as f32;
         editor.viewport.x = cx as i32 - i32::from(editor.viewport.width) / 2;
         editor.viewport.y = cy as i32 - i32::from(editor.viewport.height) / 2;
-        editor
-            .viewport
-            .clamp_to_bounds(&editor.layout.bounds, PAN_STEP);
     }
 
     fn drop_node(&mut self, node: Uuid, target: Uuid) {
@@ -4515,6 +4520,61 @@ mod tests {
         app.editor.as_mut().unwrap().selected = alpha;
         app.dispatch(Action::Cut);
         assert_eq!(app.editor.as_ref().unwrap().marked, BTreeSet::from([root]));
+    }
+
+    #[test]
+    fn manual_panning_survives_redraws_and_focus_can_be_recovered() {
+        let (mut app, _dir, root, _, _) = rich_app();
+        render(&mut app, 120, 36);
+        app.dispatch(Action::Root);
+        let initial = app.editor.as_ref().unwrap().viewport;
+        let wheel = |kind, modifiers| MouseEvent {
+            kind,
+            column: 1,
+            row: 4,
+            modifiers,
+        };
+        for _ in 0..50 {
+            app.handle_mouse(wheel(MouseEventKind::ScrollDown, KeyModifiers::NONE));
+            app.handle_mouse(wheel(MouseEventKind::ScrollUp, KeyModifiers::SHIFT));
+            render(&mut app, 120, 36);
+        }
+        let editor = app.editor.as_ref().unwrap();
+        assert_eq!(editor.viewport.x, initial.x - 150);
+        assert_eq!(editor.viewport.y, initial.y + 150);
+        assert!(!editor
+            .viewport
+            .content_rect()
+            .intersects(&editor.layout.bounds));
+        assert_eq!(editor.selected, root);
+
+        click(&mut app, 1, 4);
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 11,
+            row: 9,
+            modifiers: KeyModifiers::NONE,
+        });
+        render(&mut app, 120, 36);
+        let dragged = app.editor.as_ref().unwrap().viewport;
+        assert_eq!((dragged.x, dragged.y), (initial.x - 160, initial.y + 145));
+        app.dispatch(Action::Pan(Direction::Right));
+        render(&mut app, 120, 36);
+        assert_eq!(
+            app.editor.as_ref().unwrap().viewport.x,
+            dragged.x + PAN_STEP
+        );
+
+        app.dispatch(Action::Left);
+        render(&mut app, 120, 36);
+        let editor = app.editor.as_ref().unwrap();
+        assert_ne!(editor.selected, root);
+        assert!(editor
+            .viewport
+            .rect_to_screen(&editor.layout.get(editor.selected).unwrap().rect)
+            .is_some());
+        app.dispatch(Action::Root);
+        assert_eq!(app.editor.as_ref().unwrap().viewport, initial);
     }
 
     #[test]

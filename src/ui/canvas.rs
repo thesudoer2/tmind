@@ -237,6 +237,9 @@ fn draw_node(
     palette: &NodePalette,
     selected: bool,
 ) {
+    if !viewport.content_rect().intersects(&node.rect) {
+        return;
+    }
     let screen_x = node.rect.x - viewport.x + i32::from(canvas.x);
     let screen_y = node.rect.y - viewport.y + i32::from(canvas.y);
     let w = node.rect.w as i32;
@@ -575,20 +578,18 @@ fn draw_minimap(
         }
     }
     // Viewport outline.
-    let view_x = editor.viewport.x;
-    let view_y = editor.viewport.y;
-    let (x1, y1) = map_point(view_x, view_y);
-    let (x2, y2) = map_point(
-        view_x + i32::from(editor.viewport.width),
-        view_y + i32::from(editor.viewport.height),
-    );
-    let style = Style::default().fg(theme.muted);
-    for x in x1..=x2.min(inner.x + inner.width - 1) {
-        if let Some(cell) = buf.cell_mut((x, y1)) {
-            cell.set_symbol("·").set_style(style);
-        }
-        if let Some(cell) = buf.cell_mut((x, y2.min(inner.y + inner.height - 1))) {
-            cell.set_symbol("·").set_style(style);
+    if let Some(view) = editor.viewport.content_rect().intersection(&bounds) {
+        let (x1, y1) = map_point(view.x, view.y);
+        let (x2, y2) = map_point(view.right(), view.bottom());
+        let style = Style::default().fg(theme.muted);
+        for x in x1..=x2 {
+            for y in [y1, y2] {
+                if let Some(cell) = buf.cell_mut((x, y)) {
+                    if cell.symbol() == " " {
+                        cell.set_symbol("·").set_style(style);
+                    }
+                }
+            }
         }
     }
     let _ = canvas;

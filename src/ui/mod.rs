@@ -25,16 +25,10 @@ pub fn render(app: &mut App, frame: &mut Frame) -> Option<(u16, u16)> {
         app.ui_hits.clear();
         return None;
     }
-    // The canvas size affects layout caching, so make it current before the
-    // application recomputes the spatial layout.
     if app.screen == Screen::Editor {
-        if let Some(editor) = &app.editor {
+        if let Some(editor) = app.editor.as_mut() {
             let layout = editor::EditorLayout::new(area, editor.description_panel);
-            if let Some(editor) = app.editor.as_mut() {
-                editor
-                    .viewport
-                    .set_size(layout.canvas.width, layout.canvas.height);
-            }
+            editor.resize_canvas(layout.canvas.width, layout.canvas.height);
         }
     }
     app.prepare_render();

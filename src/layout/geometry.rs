@@ -17,11 +17,11 @@ impl CellRect {
     }
 
     pub fn right(&self) -> i32 {
-        self.x + self.w as i32
+        self.x.saturating_add(self.w as i32)
     }
 
     pub fn bottom(&self) -> i32 {
-        self.y + self.h as i32
+        self.y.saturating_add(self.h as i32)
     }
 
     pub fn center_x(&self) -> i32 {

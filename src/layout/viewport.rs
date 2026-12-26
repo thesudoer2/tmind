@@ -48,8 +48,8 @@ impl Viewport {
 
     /// Convert a logical cell to a screen cell, if visible.
     pub fn canvas_to_screen(&self, x: i32, y: i32) -> Option<(u16, u16)> {
-        let sx = x - self.x;
-        let sy = y - self.y;
+        let sx = x.saturating_sub(self.x);
+        let sy = y.saturating_sub(self.y);
         if sx >= 0 && sy >= 0 && sx < i32::from(self.width) && sy < i32::from(self.height) {
             Some((sx as u16, sy as u16))
         } else {
@@ -59,14 +59,18 @@ impl Viewport {
 
     /// Convert a screen cell to a logical canvas cell.
     pub fn screen_to_canvas(&self, sx: u16, sy: u16) -> (i32, i32) {
-        (self.x + i32::from(sx), self.y + i32::from(sy))
+        (
+            self.x.saturating_add(i32::from(sx)),
+            self.y.saturating_add(i32::from(sy)),
+        )
     }
 
     /// Translate and clip a rectangle to screen-relative coordinates.
     pub fn rect_to_screen(&self, rect: &CellRect) -> Option<CellRect> {
-        let screen = CellRect::new(rect.x - self.x, rect.y - self.y, rect.w, rect.h);
-        let view = CellRect::new(0, 0, u32::from(self.width), u32::from(self.height));
-        screen.intersection(&view)
+        let mut visible = self.content_rect().intersection(rect)?;
+        visible.x -= self.x;
+        visible.y -= self.y;
+        Some(visible)
     }
 
     pub fn pan(&mut self, dx: i32, dy: i32) {
@@ -89,20 +93,12 @@ impl Viewport {
         let margin_x = margin.min((width.saturating_sub(4)) / 2);
         let margin_y = margin.min((height.saturating_sub(2)) / 2);
 
-        if rect.x - self.x < margin_x {
-            self.x = rect.x - margin_x;
-        }
-        let right = rect.right() - self.x;
-        if right > width - margin_x {
-            self.x += right - (width - margin_x);
-        }
-        if rect.y - self.y < margin_y {
-            self.y = rect.y - margin_y;
-        }
-        let bottom = rect.bottom() - self.y;
-        if bottom > height - margin_y {
-            self.y += bottom - (height - margin_y);
-        }
+        let left = rect.x - margin_x;
+        let top = rect.y - margin_y;
+        let right = rect.right() - width + margin_x;
+        let bottom = rect.bottom() - height + margin_y;
+        self.x = self.x.max(right).min(left);
+        self.y = self.y.max(bottom).min(top);
         if rect.w as i32 > width {
             self.x = rect.x;
         }
