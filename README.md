@@ -263,10 +263,11 @@ when focus moves away.
 1. Focus a node and press `v` to mark it. A **✓** appears on its top edge.
 2. Navigate with the arrows or `hjkl` and press `v` on more nodes. You can also
    Ctrl-click nodes, or choose **Mark / unmark node** in the context menu.
-3. Press `c` to choose a **Pair** of text and background colors from the
-   active theme. Use the arrows to select a swatch and `Enter` to apply it.
-   Press `Tab` and use `←` or `→` to switch to **Text**, **Fill**, **Border**,
-   or **Line** for individual changes. Use `Shift+C` to
+3. Press `c` to open the color picker on **Pair** for text and background.
+   Use `←` or `→` to choose **Text**, **Fill**, **Border**, or **Line** instead.
+   Press `Tab` to choose a swatch with the arrows, then `Tab` again to type
+   or paste a custom color. `Shift+Tab` moves backward. Press `Enter` to apply
+   the color. Use `Shift+C` to
    include their descendants. Overlapping branches are recolored once.
 4. Press `u` to undo the whole color change, or `Ctrl+R` to redo it. Press
    `Esc` in the editor to clear the marks.
@@ -309,6 +310,8 @@ colors, and children inherit ancestor colors unless overridden.
 Each theme gives nodes tinted backgrounds. The Light theme includes seven
 text and fill pairs from the sample FreeMind map, including Lavender, Mint,
 and Peach. The picker also offers named colors and custom `#rrggbb` values.
+Applied custom colors appear as reusable swatches across maps and sessions
+in the same data directory. Each color is saved once.
 Choose **Default** to clear the selected override. Explicit fills are saved
 with the map and carried into FreeMind, SVG, and Graphviz exports.
 
@@ -323,6 +326,7 @@ Paths follow XDG conventions:
 ```
 ~/.config/tmind/config.toml
 ~/.local/share/tmind/
+├── custom-colors.json
 ├── maps/<uuid>.json
 └── backups/
 ```

@@ -669,12 +669,10 @@ fn color_picker(
         );
     }
 
-    let hint = if state.focus == ColorFocus::Slot {
-        "← → change slot · Enter choose colors"
-    } else if state.slot == crate::commands::ColorSlot::Pair {
-        "Pair sets text and fill · Tab change slot · Enter apply"
-    } else {
-        "Arrows choose · Tab change focus · Enter apply"
+    let hint = match state.focus {
+        ColorFocus::Slot => "← → change slot · Tab choose colors",
+        ColorFocus::Palette => "Arrows choose · Tab custom color · Enter apply",
+        ColorFocus::Custom => "Type or paste a color · Enter apply and save",
     };
     label(
         frame,
@@ -685,7 +683,12 @@ fn color_picker(
     let columns = ColorPickerState::columns(area.width);
     let cell_width = inner.width / columns as u16;
     let rows = usize::from(inner.height.saturating_sub(7));
-    let selected_row = state.index / columns;
+    let selected_index = if state.focus == ColorFocus::Custom {
+        state.custom_index()
+    } else {
+        state.index
+    };
+    let selected_row = selected_index / columns;
     let first = selected_row.saturating_add(1).saturating_sub(rows) * columns;
     let last = (first + columns * rows).min(state.custom_index() + 1);
     for index in first..last {
@@ -697,7 +700,7 @@ fn color_picker(
             width: cell_width.saturating_sub(1),
             height: 1,
         };
-        let selected = index == state.index;
+        let selected = index == selected_index && state.focus != ColorFocus::Slot;
         let (name, style) = if let Some(color) = state.color(index) {
             let name = if index < state.first_named() {
                 state.suggestions[index - 1].0.clone()
@@ -725,13 +728,9 @@ fn color_picker(
                 Style::default().fg(theme.foreground).bg(theme.surface_alt),
             )
         };
-        let marker = if selected && state.focus == ColorFocus::Palette {
-            "›"
-        } else {
-            " "
-        };
+        let marker = if selected { "›" } else { " " };
         let text = crate::text::pad_to_width(&format!("{marker} {name}"), cell.width as usize);
-        let style = if selected && state.focus == ColorFocus::Palette {
+        let style = if selected {
             style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
         } else {
             style
@@ -741,7 +740,12 @@ fn color_picker(
     }
 
     let custom_y = inner.y + inner.height.saturating_sub(5);
-    if let Some(color) = state.color(state.index) {
+    let preview_color = if state.focus == ColorFocus::Custom {
+        NodeColor::parse(&state.custom.text)
+    } else {
+        state.color(state.index)
+    };
+    if let Some(color) = preview_color {
         let preview = if state.slot == crate::commands::ColorSlot::Pair {
             let pair = app.theme.pair_for(color.rgb());
             format!("Text {}   Fill {}", pair.text, pair.fill)

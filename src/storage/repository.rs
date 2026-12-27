@@ -110,6 +110,39 @@ impl Store {
         self.paths.maps_dir.join(format!("{id}.json"))
     }
 
+    /// Custom swatches belong to the user's data directory, independent of maps.
+    pub fn custom_colors(&self) -> Result<Vec<Rgb>> {
+        let path = self.paths.data_dir.join("custom-colors.json");
+        let contents = match fs::read_to_string(&path) {
+            Ok(contents) => contents,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(err.into()),
+        };
+        let mut colors = Vec::new();
+        for value in serde_json::from_str::<Vec<String>>(&contents)? {
+            let rgb = Rgb::parse_hex(&value)
+                .ok_or_else(|| AppError::invalid(format!("invalid saved color '{value}'")))?;
+            if !colors.contains(&rgb) {
+                colors.push(rgb);
+            }
+        }
+        Ok(colors)
+    }
+
+    pub fn remember_custom_color(&self, rgb: Rgb) -> Result<()> {
+        let mut colors = self.custom_colors()?;
+        if colors.contains(&rgb) {
+            return Ok(());
+        }
+        colors.insert(0, rgb);
+        let values: Vec<_> = colors.into_iter().map(Rgb::hex).collect();
+        let contents = serde_json::to_string_pretty(&values)?;
+        atomic_write(
+            &self.paths.data_dir.join("custom-colors.json"),
+            contents.as_bytes(),
+        )
+    }
+
     /// List every `.json` file in the maps directory, isolating failures.
     pub fn list_entries(&self) -> Result<Vec<MapEntry>> {
         fs::create_dir_all(&self.paths.maps_dir)?;
