@@ -54,7 +54,7 @@ pub fn entries(app: &App) -> Vec<HelpEntry> {
         ("Mouse right-click", "Open the context menu", "Mouse"),
         ("Wheel", "Scroll the map list or pan the canvas", "Mouse"),
         ("Shift+Wheel", "Pan the canvas horizontally", "Mouse"),
-        ("Ctrl+Wheel", "Change canvas detail level", "Mouse"),
+        ("Ctrl+Wheel", "Zoom around the pointer", "Mouse"),
         ("Drag empty canvas", "Pan the canvas", "Mouse"),
         (
             "Drag node onto node",

@@ -117,7 +117,23 @@ fn draw_header(app: &App, frame: &mut Frame, area: Rect) {
     let Some(editor) = &app.editor else {
         return;
     };
-    let title = format!("◆ {}", truncate_to_width(&editor.map.name, 48, true));
+    let zoom = editor.viewport.zoom_label();
+    let meta = if area.width > 60 {
+        format!(
+            "{} visible / {} nodes · {} · {zoom}",
+            editor.layout.order.len(),
+            editor.map.node_count(),
+            editor.map.layout.label()
+        )
+    } else {
+        zoom
+    };
+    let reserved = display_width(&meta) as u16 + 2;
+    let title_width = area.width.saturating_sub(reserved + 4).min(48);
+    let title = format!(
+        "◆ {}",
+        truncate_to_width(&editor.map.name, usize::from(title_width), true)
+    );
     put_text(
         frame.buffer_mut(),
         area,
@@ -129,28 +145,14 @@ fn draw_header(app: &App, frame: &mut Frame, area: Rect) {
             .bg(theme.surface)
             .add_modifier(Modifier::BOLD),
     );
-    let meta = format!(
-        "{} visible / {} nodes · {} · {}",
-        editor
-            .layout
-            .order
-            .len()
-            .max(editor.map.visible_node_count()),
-        editor.map.node_count(),
-        editor.map.layout.label(),
-        editor.detail.label(),
+    put_text(
+        frame.buffer_mut(),
+        area,
+        area.x + area.width.saturating_sub(reserved),
+        area.y,
+        &meta,
+        Style::default().fg(theme.muted).bg(theme.surface),
     );
-    if area.width > 60 {
-        let x = area.x + area.width.saturating_sub(display_width(&meta) as u16 + 2);
-        put_text(
-            frame.buffer_mut(),
-            area,
-            x,
-            area.y,
-            &meta,
-            Style::default().fg(theme.muted).bg(theme.surface),
-        );
-    }
     let subtitle = if editor.dirty {
         "● modified · autosave pending"
     } else {
@@ -537,7 +539,7 @@ pub fn render(
     }
     draw_header(app, frame, layout.header);
     draw_toolbar(app, frame, layout.toolbar, hits);
-    let minimap = canvas::minimap_rect(layout.canvas, editor.show_minimap);
+    let minimap = canvas::minimap_rect(layout.canvas, editor);
     canvas::render(app, editor, frame, layout.canvas, minimap, hits);
     if let Some(area) = layout.description {
         draw_notes_panel(app, frame, area, hits);

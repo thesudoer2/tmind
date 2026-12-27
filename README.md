@@ -189,7 +189,7 @@ passed.
 | `z M` / `z R` | Fold/unfold all |
 | `z d` | Expand to depth |
 | `Alt+arrows` | Pan viewport |
-| `+` / `-` | Increase/decrease detail |
+| `+` / `-` | Zoom in/out around the focused node |
 | `0` | Select and center root |
 | `f` | Center selection |
 | `/` | Search nodes |
@@ -232,13 +232,25 @@ Mouse capture is enabled by default and can be disabled with `--no-mouse` or
 | Drag empty canvas | Pan |
 | Scroll | Vertical pan |
 | `Shift`+scroll | Horizontal pan |
-| `Ctrl`+scroll | Change detail level |
+| `Ctrl`+scroll | Zoom in/out around the pointer |
 | Click minimap | Center canvas |
 | Click toolbar/buttons | Run action / confirm / cancel |
 
 Context menus are fully keyboard-navigable: arrows move, `Enter` activates,
 `Esc` closes. Dialogs use `Tab`/`Shift+Tab` for focus, arrows to change values,
 `Space` to toggle, `Enter` to confirm, and `Esc` to cancel.
+
+## Zoom and fit
+
+Press `Ctrl+F` to fit the entire visible map in the canvas. The view adjusts
+when you resize the terminal or fold a branch. Zooming out replaces boxes
+with short labels and, at smaller scales, colored markers. Select a node
+with the arrow keys or a click, then press `+` to zoom in. You can also
+hold `Ctrl` and scroll over any point on the canvas. The header shows the
+current zoom percentage.
+
+Zoom affects the editor view only. The map, its saved layout and exports
+keep their original geometry.
 
 ## Focus and multi-node coloring
 
@@ -461,8 +473,8 @@ sha256sum -c SHA256SUMS
 
 ## Known limitations
 
-- Terminal cells are discrete; zooming is represented by detail levels,
-  spacing, and node sizing rather than arbitrary graphical scaling.
+- Terminal fonts have a fixed size. At very low zoom, nearby nodes can
+  share a cell. Use the arrow keys to select a node and zoom in to read it.
 - Some terminals do not report all mouse modifier combinations; all operations
   remain available from the keyboard.
 - Markdown import recognizes headings, bullets, ordered lists, quotes, links,

@@ -47,7 +47,7 @@ pub fn render(app: &mut App, frame: &mut Frame) -> Option<(u16, u16)> {
                 editor_areas = Some((
                     layout.canvas,
                     layout.description.unwrap_or_default(),
-                    canvas::minimap_rect(layout.canvas, editor.show_minimap).unwrap_or_default(),
+                    canvas::minimap_rect(layout.canvas, editor).unwrap_or_default(),
                 ));
             }
         }

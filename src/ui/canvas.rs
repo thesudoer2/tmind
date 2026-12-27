@@ -7,15 +7,16 @@ use crate::layout::{
 };
 use crate::text::{display_width, truncate_to_width, wrap_text};
 use crate::themes::UiTheme;
-use crate::ui::widgets::{put_text, record, UiHit};
+use crate::ui::widgets::{put_text, put_text_at, record, UiHit};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::Frame;
+use std::borrow::Cow;
 use std::collections::HashSet;
 use uuid::Uuid;
 
-/// Level of canvas detail chosen with `+` / `-` or Ctrl+wheel.
+/// Base node measurement before viewport scaling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DetailLevel {
     Compact,
@@ -334,18 +335,11 @@ fn draw_node(
         });
     for (index, line) in node.title_lines.iter().enumerate() {
         let y = screen_y + 1 + index as i32;
-        if y <= top || y >= bottom - 1 {
+        if y < top || y >= bottom {
             continue;
         }
         let clipped = truncate_to_width(line, inner_width, true);
-        put_text(
-            buf,
-            canvas,
-            inner_left as u16,
-            y as u16,
-            &clipped,
-            title_style,
-        );
+        put_text_at(buf, canvas, inner_left, y as u16, &clipped, title_style);
     }
 
     let regions = node.regions();
@@ -425,7 +419,7 @@ fn draw_connection(
         return;
     }
     let mut plot = |x: i32, y: i32, mask: u8| {
-        let Some((sx, sy)) = viewport.canvas_to_screen(x, y) else {
+        let Some((sx, sy)) = viewport.scaled_to_screen(x, y) else {
             return;
         };
         let px = canvas.x + sx;
@@ -441,6 +435,16 @@ fn draw_connection(
             cell.set_symbol(&line_char(mask).to_string())
                 .set_style(style);
         }
+    };
+    let projected;
+    let points = if viewport.scale() == 1.0 {
+        points
+    } else {
+        projected = points
+            .iter()
+            .map(|&(x, y)| viewport.project(x, y))
+            .collect::<Vec<_>>();
+        &projected
     };
     for pair in points.windows(2) {
         let (x1, y1) = pair[0];
@@ -521,10 +525,10 @@ fn draw_minimap(
     hits: &mut Vec<(Rect, UiHit)>,
 ) {
     let theme = &app.ui_theme;
-    let bounds = editor.layout.bounds;
-    if bounds.w == 0 || bounds.h == 0 {
+    if editor.layout.bounds.w == 0 || editor.layout.bounds.h == 0 {
         return;
     }
+    let bounds = editor.viewport.project_rect(&editor.layout.bounds);
     frame.render_widget(
         ratatui::widgets::Block::default()
             .borders(ratatui::widgets::Borders::ALL)
@@ -558,7 +562,10 @@ fn draw_minimap(
         let Some(node) = editor.layout.get(*id) else {
             continue;
         };
-        let (x, y) = map_point(node.rect.center_x(), node.rect.center_y());
+        let (cx, cy) = editor
+            .viewport
+            .project(node.rect.center_x(), node.rect.center_y());
+        let (x, y) = map_point(cx, cy);
         let selected = *id == editor.selected;
         let color = node_color_for(theme, &editor.map, *id, None);
         let style = Style::default()
@@ -644,26 +651,45 @@ pub fn render(
         );
     }
 
-    for id in &editor.layout.order {
-        let Some(node) = editor.layout.get(*id) else {
+    // At very small scales several nodes can occupy one cell. Draw the focus
+    // last so the visible marker and the mouse target agree.
+    let order = editor
+        .layout
+        .order
+        .iter()
+        .copied()
+        .filter(|id| *id != editor.selected)
+        .chain(std::iter::once(editor.selected));
+    for id in order {
+        let Some(node) = editor.layout.get(id) else {
             continue;
         };
-        let selected = *id == editor.selected;
-        let mut has_hit = search_ids.contains(id);
+        let rect = editor.viewport.project_rect(&node.rect);
+        let Some(visible) = editor.viewport.clip_scaled(&rect) else {
+            continue;
+        };
+        let screen = Rect::new(
+            canvas.x + visible.x as u16,
+            canvas.y + visible.y as u16,
+            visible.w as u16,
+            visible.h as u16,
+        );
+        let selected = id == editor.selected;
+        let mut has_hit = search_ids.contains(&id);
         let drag_target = drag.and_then(|drag| drag.target);
         let mut drag_invalid = false;
         if let Some(target) = drag_target {
-            if target == *id {
+            if target == id {
                 let source = drag.map(|drag| drag.node);
                 let invalid = source
-                    .map(|source| source == *id || editor.map.is_descendant_of(*id, source))
+                    .map(|source| source == id || editor.map.is_descendant_of(id, source))
                     .unwrap_or(false);
                 drag_invalid = invalid;
                 has_hit = true;
             }
         }
         if let Some(state) = move_state {
-            if state.destination == *id {
+            if state.destination == id {
                 has_hit = true;
                 drag_invalid = state.destination == state.node
                     || editor.map.is_descendant_of(state.destination, state.node);
@@ -675,7 +701,7 @@ pub fn render(
                 border: theme.danger,
                 ..palette
             }
-        } else if drag_target == Some(*id) {
+        } else if drag_target == Some(id) {
             NodePalette {
                 border: theme.success,
                 ..palette
@@ -683,20 +709,37 @@ pub fn render(
         } else {
             palette
         };
+        record(hits, screen, UiHit::Node(id, None));
+        let marked = editor.marked.contains(&id);
+        if editor.viewport.scale() < 1.0 {
+            draw_overview_node(buf, screen, node, &palette, theme, selected, marked);
+            continue;
+        }
+        let node = if editor.viewport.scale() > 1.0 {
+            let mut enlarged = node.clone();
+            enlarged.rect = rect;
+            if let Some(source) = editor.map.get(id) {
+                enlarged.title_lines =
+                    wrap_text(&source.title, (rect.w - 4) as usize, (rect.h - 3) as usize);
+            }
+            Cow::Owned(enlarged)
+        } else {
+            Cow::Borrowed(node)
+        };
         draw_node(
             buf,
             canvas,
             &editor.viewport,
             theme,
-            node,
+            &node,
             &palette,
             selected,
         );
 
-        if editor.marked.contains(id) {
+        if marked {
             if let Some((x, y)) = editor
                 .viewport
-                .canvas_to_screen(node.rect.x + 2, node.rect.y)
+                .scaled_to_screen(node.rect.x + 2, node.rect.y)
             {
                 let cell = (canvas.x + x, canvas.y + y);
                 if canvas.contains(cell.into()) {
@@ -709,34 +752,20 @@ pub fn render(
         }
 
         // Record hit regions in screen coordinates.
-        if let Some(rect) = editor.viewport.rect_to_screen(&node.rect) {
-            let screen = Rect {
-                x: canvas.x.saturating_add(rect.x.max(0) as u16),
-                y: canvas.y.saturating_add(rect.y.max(0) as u16),
-                width: rect.w.min(u32::from(canvas.width)) as u16,
-                height: rect.h.min(u32::from(canvas.height)) as u16,
-            };
-            record(hits, screen, UiHit::Node(*id, None));
-            let regions = node.regions();
-            let mut add_indicator = |rect: CellRect, indicator: NodeIndicator| {
-                if let Some(rect) = editor.viewport.rect_to_screen(&rect) {
-                    let screen = Rect {
-                        x: canvas.x.saturating_add(rect.x.max(0) as u16),
-                        y: canvas.y.saturating_add(rect.y.max(0) as u16),
-                        width: rect.w.min(u32::from(canvas.width)) as u16,
-                        height: rect.h.min(u32::from(canvas.height)) as u16,
-                    };
-                    record(hits, screen, UiHit::Node(*id, Some(indicator)));
-                }
-            };
-            if let Some(fold) = regions.fold {
-                add_indicator(fold, NodeIndicator::Fold);
-            }
-            if let Some(desc) = regions.desc {
-                add_indicator(desc, NodeIndicator::Description);
-            }
-            if let Some(color) = regions.color {
-                add_indicator(color, NodeIndicator::Color);
+        let regions = node.regions();
+        for (region, indicator) in [
+            (regions.fold, NodeIndicator::Fold),
+            (regions.desc, NodeIndicator::Description),
+            (regions.color, NodeIndicator::Color),
+        ] {
+            if let Some(rect) = region.and_then(|r| editor.viewport.clip_scaled(&r)) {
+                let screen = Rect::new(
+                    canvas.x + rect.x as u16,
+                    canvas.y + rect.y as u16,
+                    rect.w as u16,
+                    rect.h as u16,
+                );
+                record(hits, screen, UiHit::Node(id, Some(indicator)));
             }
         }
     }
@@ -779,9 +808,55 @@ pub fn render(
     }
 }
 
+/// Use a single line when a node is too small for a box and its indicators.
+fn draw_overview_node(
+    buf: &mut Buffer,
+    screen: Rect,
+    node: &LayoutNode,
+    palette: &NodePalette,
+    theme: &UiTheme,
+    selected: bool,
+    marked: bool,
+) {
+    let marker = if selected {
+        "▶"
+    } else if marked {
+        "✓"
+    } else if node.collapsed {
+        "+"
+    } else if node.depth == 0 {
+        "◆"
+    } else {
+        "•"
+    };
+    let style = if selected {
+        let (ink, background) = theme.focus_colors();
+        Style::default()
+            .fg(ink)
+            .bg(background)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(palette.border).bg(palette.fill)
+    };
+    let y = screen.y + screen.height / 2;
+    if screen.width < 4 {
+        put_text(buf, screen, screen.x + screen.width / 2, y, marker, style);
+        return;
+    }
+    let title = truncate_to_width(&node.title_lines[0], usize::from(screen.width - 2), true);
+    put_text(
+        buf,
+        screen,
+        screen.x,
+        y,
+        &format!("{marker} {title}"),
+        style,
+    );
+}
+
 /// Compute the minimap rectangle inside the canvas.
-pub fn minimap_rect(canvas: Rect, show: bool) -> Option<Rect> {
-    if !show || canvas.width < 44 || canvas.height < 14 {
+pub fn minimap_rect(canvas: Rect, editor: &EditorState) -> Option<Rect> {
+    if !editor.show_minimap || editor.viewport.fitted() || canvas.width < 44 || canvas.height < 14 {
         return None;
     }
     let width = (canvas.width / 4).clamp(18, 30);
@@ -839,12 +914,8 @@ mod tests {
         let layout = crate::layout::compute_layout(&map, map.layout, &sizer);
         let node = layout.get(id).unwrap();
         let area = Rect::new(0, 0, 50, 12);
-        let viewport = Viewport {
-            x: node.rect.x,
-            y: node.rect.y,
-            width: 50,
-            height: 12,
-        };
+        let mut viewport = Viewport::new(50, 12);
+        viewport.show_from(&node.rect);
         for name in [
             "light",
             "dark",

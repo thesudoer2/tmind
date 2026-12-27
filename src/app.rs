@@ -285,6 +285,10 @@ impl EditorState {
         let sizer = TerminalSizer::from_config(config, self.detail);
         self.layout = crate::layout::compute_layout(&self.map, self.map.layout, &sizer);
         self.layout_dirty = false;
+        if self.viewport.fitted() {
+            self.viewport.fit(&self.layout.bounds);
+            return;
+        }
         if self.center_pending {
             if let Some(root) = self.layout.get(self.map.root_id) {
                 self.viewport.center_on(&root.rect);
@@ -305,10 +309,15 @@ impl EditorState {
         if (view.width, view.height) == (width, height) {
             return;
         }
+        if view.fitted() {
+            view.set_size(width, height);
+            view.fit(&self.layout.bounds);
+            return;
+        }
         let was_visible = self
             .layout
             .get(self.selected)
-            .is_some_and(|node| view.content_rect().intersects(&node.rect));
+            .is_some_and(|node| view.rect_to_screen(&node.rect).is_some());
         view.pan(
             (i32::from(view.width) - i32::from(width)) / 2,
             (i32::from(view.height) - i32::from(height)) / 2,
@@ -1369,8 +1378,8 @@ impl App {
                 self.mode = Mode::Prompt(PromptState::single(PromptKind::ExpandDepth, "2", false));
             }
             Action::Pan(direction) => self.pan(direction),
-            Action::DetailIn => self.change_detail(true),
-            Action::DetailOut => self.change_detail(false),
+            Action::DetailIn => self.zoom(true, None),
+            Action::DetailOut => self.zoom(false, None),
             Action::Root => {
                 if let Some(editor) = self.editor.as_mut() {
                     editor.selected = editor.map.root_id;
@@ -2848,19 +2857,20 @@ impl App {
         }
     }
 
-    fn change_detail(&mut self, increase: bool) {
+    fn zoom(&mut self, increase: bool, pointer: Option<(u16, u16)>) {
+        self.sync_editor_layout();
         let Some(editor) = self.editor.as_mut() else {
             return;
         };
-        editor.detail = if increase {
-            editor.detail.increase()
-        } else {
-            editor.detail.decrease()
-        };
-        editor.layout_dirty = true;
-        let label = editor.detail.label();
-        self.sync_editor_layout();
-        self.info(format!("Canvas detail: {label}"));
+        let view = &mut editor.viewport;
+        let anchor = pointer
+            .or_else(|| {
+                let node = editor.layout.get(editor.selected)?;
+                let (x, y) = node.rect.center();
+                view.canvas_to_screen(x, y)
+            })
+            .unwrap_or((view.width / 2, view.height / 2));
+        view.zoom(increase, anchor);
     }
 
     fn center_selected(&mut self) {
@@ -2876,10 +2886,7 @@ impl App {
     fn fit_view(&mut self) {
         self.sync_editor_layout();
         if let Some(editor) = self.editor.as_mut() {
-            let bounds = editor.layout.bounds;
-            editor.viewport.show_from(&bounds);
-            editor.viewport.clamp_to_bounds(&bounds, PAN_STEP);
-            self.info("Fit map to view");
+            editor.viewport.fit(&editor.layout.bounds);
         }
     }
 
@@ -3184,6 +3191,9 @@ impl App {
                 push(Action::BranchColor, "Branch color…", node.is_some());
                 push(Action::ToggleFold, "Fold / unfold", has_children);
                 push(Action::Center, "Center on node", node.is_some());
+                push(Action::DetailIn, "Zoom in", true);
+                push(Action::DetailOut, "Zoom out", true);
+                push(Action::Fit, "Fit map to view", true);
                 push(Action::Delete, "Delete subtree", node.is_some() && !is_root);
             }
         }
@@ -3670,16 +3680,19 @@ impl App {
 
     fn handle_canvas_scroll(&mut self, event: MouseEvent) {
         if event.modifiers.contains(KeyModifiers::CONTROL) {
-            let Some(editor) = self.editor.as_mut() else {
+            let Some(editor) = self.editor.as_ref() else {
                 return;
             };
-            editor.detail = match event.kind {
-                MouseEventKind::ScrollUp => editor.detail.increase(),
-                MouseEventKind::ScrollDown => editor.detail.decrease(),
-                _ => editor.detail,
+            let area = editor.canvas_area;
+            if !crate::ui::widgets::inside(area, event.column, event.row) {
+                return;
+            }
+            let increase = match event.kind {
+                MouseEventKind::ScrollUp => true,
+                MouseEventKind::ScrollDown => false,
+                _ => return,
             };
-            editor.layout_dirty = true;
-            self.sync_editor_layout();
+            self.zoom(increase, Some((event.column - area.x, event.row - area.y)));
             return;
         }
         let horizontal = event.modifiers.contains(KeyModifiers::SHIFT)
@@ -3707,8 +3720,9 @@ impl App {
         let fy = f32::from(y.saturating_sub(area.y)) / f32::from(area.height.max(1));
         let cx = bounds.x as f32 + fx * bounds.w as f32;
         let cy = bounds.y as f32 + fy * bounds.h as f32;
-        editor.viewport.x = cx as i32 - i32::from(editor.viewport.width) / 2;
-        editor.viewport.y = cy as i32 - i32::from(editor.viewport.height) / 2;
+        editor
+            .viewport
+            .center_on(&crate::layout::CellRect::new(cx as i32, cy as i32, 1, 1));
     }
 
     fn drop_node(&mut self, node: Uuid, target: Uuid) {
@@ -4678,6 +4692,89 @@ mod tests {
         app.editor.as_mut().unwrap().selected = alpha;
         app.dispatch(Action::Cut);
         assert_eq!(app.editor.as_ref().unwrap().marked, BTreeSet::from([root]));
+    }
+
+    #[test]
+    fn zoom_keys_and_wheel_anchor_the_view_and_preserve_node_hits() {
+        let (mut app, _dir, root, _, _) = rich_app();
+        render(&mut app, 120, 36);
+        app.dispatch(Action::Root);
+        let editor = app.editor.as_ref().unwrap();
+        let root_rect = editor.layout.get(root).unwrap().rect;
+        let center = root_rect.center();
+        let original = editor.viewport;
+        let anchor = original.canvas_to_screen(center.0, center.1).unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::SHIFT));
+        render(&mut app, 120, 36);
+        let editor = app.editor.as_ref().unwrap();
+        assert_eq!(editor.viewport.zoom_label(), "125%");
+        assert_eq!(
+            editor.viewport.canvas_to_screen(center.0, center.1),
+            Some(anchor)
+        );
+        assert!(editor.viewport.project_rect(&root_rect).w > root_rect.w);
+        let notes = hit_point(&app, UiHit::Node(root, Some(NodeIndicator::Description))).unwrap();
+        click(&mut app, notes.0, notes.1);
+        assert!(matches!(app.mode, Mode::Description(_)));
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Char('-')));
+        assert_eq!(app.editor.as_ref().unwrap().viewport, original);
+
+        let area = app.editor.as_ref().unwrap().canvas_area;
+        let pointer = (10, 8);
+        let point = original.screen_to_canvas(pointer.0, pointer.1);
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: area.x + pointer.0,
+            row: area.y + pointer.1,
+            modifiers: KeyModifiers::CONTROL,
+        });
+        render(&mut app, 120, 36);
+        let editor = app.editor.as_ref().unwrap();
+        assert_eq!(
+            editor.viewport.canvas_to_screen(point.0, point.1),
+            Some(pointer)
+        );
+        assert_eq!(editor.selected, root);
+        assert!(!editor.dirty);
+    }
+
+    #[test]
+    fn fit_shows_the_whole_map_and_tracks_resize_and_folding() {
+        let (mut app, _dir, root, _, _) = rich_app();
+        let editor = app.editor.as_mut().unwrap();
+        for i in 0..35 {
+            editor
+                .map
+                .add_child_direct(root, format!("Branch {i}"))
+                .unwrap();
+        }
+        editor.layout_dirty = true;
+        render(&mut app, 90, 24);
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        for (width, height) in [(90, 24), (60, 16), (120, 40)] {
+            render(&mut app, width, height);
+            let editor = app.editor.as_ref().unwrap();
+            assert!(editor.viewport.fitted());
+            assert!(editor.viewport.scale() < 1.0);
+            let bounds = editor.viewport.project_rect(&editor.layout.bounds);
+            assert_eq!(
+                editor.viewport.content_rect().intersection(&bounds),
+                Some(bounds)
+            );
+            for id in &editor.layout.order {
+                assert!(hit_point(&app, UiHit::Node(*id, None)).is_some());
+            }
+            assert!(hit_point(&app, UiHit::Minimap).is_none());
+        }
+        app.dispatch(Action::Root);
+        app.dispatch(Action::Fit);
+        app.dispatch(Action::ToggleFold);
+        assert_eq!(app.editor.as_ref().unwrap().viewport.scale(), 1.0);
+        app.dispatch(Action::ToggleFold);
+        assert!(app.editor.as_ref().unwrap().viewport.scale() < 1.0);
+        app.dispatch(Action::Pan(Direction::Down));
+        assert!(!app.editor.as_ref().unwrap().viewport.fitted());
     }
 
     #[test]

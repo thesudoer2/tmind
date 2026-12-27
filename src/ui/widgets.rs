@@ -242,27 +242,45 @@ pub fn fill(frame: &mut ratatui::Frame, area: Rect, style: Style) {
 /// Write text into a buffer, clipped to `clip`, using display-width-aware
 /// truncation. Returns the number of columns written.
 pub fn put_text(buf: &mut Buffer, clip: Rect, x: u16, y: u16, text: &str, style: Style) -> u16 {
+    put_text_at(buf, clip, i32::from(x), y, text, style)
+}
+
+/// A panned node can start to the left of the terminal.
+pub(crate) fn put_text_at(
+    buf: &mut Buffer,
+    clip: Rect,
+    x: i32,
+    y: u16,
+    text: &str,
+    style: Style,
+) -> u16 {
     if y < clip.y || y >= clip.y.saturating_add(clip.height) {
         return 0;
     }
-    let start = x.max(clip.x);
     let right = clip.x.saturating_add(clip.width);
-    if start >= right {
+    if x >= i32::from(right) {
         return 0;
     }
-    let skip = usize::from(start - x);
-    let clipped = truncate_to_width(text, usize::from(right - start), false);
-    // Truncation by bytes can split a grapheme; use a char-safe skip instead.
-    let mut skipped = String::new();
+    let start = x.max(i32::from(clip.x)) as u16;
+    let skip = (i32::from(start) - x) as usize;
+    let mut skipped = 0;
+    let mut bytes = 0;
     for grapheme in unicode_segmentation::UnicodeSegmentation::graphemes(text, true) {
-        if display_width(&skipped) >= skip {
+        if skipped >= skip {
             break;
         }
-        skipped.push_str(grapheme);
+        skipped += display_width(grapheme);
+        bytes += grapheme.len();
     }
-    let tail = &text[skipped.len().min(text.len())..];
-    let rendered = truncate_to_width(tail, usize::from(right - start), false);
-    let mut cell_x = start;
+    if skipped < skip {
+        return 0;
+    }
+    let mut cell_x = start.saturating_add((skipped - skip) as u16);
+    let rendered = truncate_to_width(
+        &text[bytes..],
+        usize::from(right.saturating_sub(cell_x)),
+        false,
+    );
     for ch in rendered.chars() {
         if cell_x >= right {
             break;
@@ -280,7 +298,6 @@ pub fn put_text(buf: &mut Buffer, clip: Rect, x: u16, y: u16, text: &str, style:
         }
         cell_x = cell_x.saturating_add(width);
     }
-    let _ = clipped;
     cell_x.saturating_sub(start)
 }
 
