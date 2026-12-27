@@ -49,7 +49,7 @@ Download the `amd64.deb` package from the [latest release](https://github.com/th
 Run these commands from the download directory, using the version you downloaded.
 
 ```bash
-sudo apt install ./tmind_0.2.0_amd64.deb
+sudo apt install ./tmind_0.3.0_amd64.deb
 tmind
 ```
 
@@ -59,8 +59,8 @@ Download the `linux-x86_64.tar.gz` archive from the [latest release](https://git
 The archive contains a statically linked executable that runs directly after extraction.
 
 ```bash
-tar -xzf tmind-0.2.0-linux-x86_64.tar.gz
-./tmind-0.2.0-linux-x86_64/bin/tmind
+tar -xzf tmind-0.3.0-linux-x86_64.tar.gz
+./tmind-0.3.0-linux-x86_64/bin/tmind
 ```
 
 Both downloads work without Rust. Use a terminal with a Unicode font that
@@ -458,7 +458,7 @@ pushes to `master`, version tags, and manual runs. After the checks pass,
 download the Debian package, portable archive, and `SHA256SUMS` from the
 `tmind-linux-x86_64` workflow artifact.
 
-Pushing a tag such as `v0.2.0` publishes those files as a GitHub release
+Pushing a tag such as `v0.3.0` publishes those files as a GitHub release
 when the tag matches the version in `Cargo.toml`. To build the files locally,
 install the Rust musl target and documentation, then run the packaging script
 with Python 3 and `dpkg-deb` available.
