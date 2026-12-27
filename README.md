@@ -49,7 +49,7 @@ Download the `amd64.deb` package from the [latest release](https://github.com/th
 Run these commands from the download directory, using the version you downloaded.
 
 ```bash
-sudo apt install ./tmind_0.4.0_amd64.deb
+sudo apt install ./tmind_0.5.0_amd64.deb
 tmind
 ```
 
@@ -59,8 +59,8 @@ Download the `linux-x86_64.tar.gz` archive from the [latest release](https://git
 The archive contains a statically linked executable that runs directly after extraction.
 
 ```bash
-tar -xzf tmind-0.4.0-linux-x86_64.tar.gz
-./tmind-0.4.0-linux-x86_64/bin/tmind
+tar -xzf tmind-0.5.0-linux-x86_64.tar.gz
+./tmind-0.5.0-linux-x86_64/bin/tmind
 ```
 
 Both downloads work without Rust. Use a terminal with a Unicode font that
@@ -479,7 +479,7 @@ and commits the bump locally. Omit the version to rebuild the current one.
 ```bash
 rustup target add x86_64-unknown-linux-musl
 rustup component add rust-docs
-python3 scripts/release.py 0.4.0
+python3 scripts/release.py 0.5.0
 ```
 
 The script writes the packages and checksums to `target/release-assets/`.
