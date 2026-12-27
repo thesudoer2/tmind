@@ -1,7 +1,7 @@
 //! Terminal canvas: spatial node drawing, connections, hit regions and minimap.
 
 use crate::app::{App, EditorState, Mode};
-use crate::domain::{MindMap, NodeColor};
+use crate::domain::MindMap;
 use crate::layout::{
     CellRect, LayoutNode, MeasureContext, MeasuredNode, NodeIndicator, NodeSizer, Viewport,
 };
@@ -144,14 +144,6 @@ struct NodePalette {
     connection: Color,
 }
 
-fn branch_index(map: &MindMap, id: Uuid) -> usize {
-    let top = map.top_level_ancestor(id);
-    map.children(map.root_id)
-        .ok()
-        .and_then(|children| children.iter().position(|child| *child == top))
-        .unwrap_or(0)
-}
-
 fn node_palette(
     map: &MindMap,
     theme: &UiTheme,
@@ -168,54 +160,26 @@ fn node_palette(
             connection: theme.connection,
         };
     };
-    let branch = branch_index(map, node.id);
-    let branch_color = theme.branch_color(branch);
-    let is_root = node.id == map.root_id;
-    let explicit_fg = source.style.foreground;
-    let inherited = map.effective_foreground(node.id);
-    let text = inherited
+    let colors = theme.rgb.node_colors(map, source);
+    let (text, fill) = theme.node_pair(colors);
+    let connection = source
+        .style
+        .connection
         .map(|color| theme.node_color(color))
-        .unwrap_or(if is_root { theme.root } else { branch_color });
-    let connection = map
-        .effective_connection_color(node.id)
-        .map(|color| theme.node_color(color))
-        .unwrap_or_else(|| {
-            if source.style.foreground.is_some() || inherited.is_some() {
-                text
-            } else if is_root {
-                theme.connection
-            } else {
-                branch_color
-            }
-        });
+        .unwrap_or_else(|| theme.rgb(colors.line_on(theme.rgb.background)));
     let explicit_border = source.style.border.map(|color| theme.node_color(color));
     let border = if selected {
         theme.focus_colors().0
     } else if has_hit {
         theme.warning
     } else {
-        explicit_border.unwrap_or(if is_root { theme.root } else { branch_color })
+        explicit_border.unwrap_or(text)
     };
-    let fill = source
-        .style
-        .background
-        .map(|color| theme.node_color(color))
-        .unwrap_or_else(|| {
-            if is_root {
-                theme.surface_alt
-            } else {
-                theme.surface
-            }
-        });
-    let swatch = explicit_fg
-        .or(inherited)
-        .map(|color| theme.node_color(color))
-        .unwrap_or(if is_root { theme.root } else { branch_color });
     NodePalette {
         border,
         text,
         fill,
-        swatch,
+        swatch: text,
         connection,
     }
 }
@@ -509,13 +473,6 @@ fn draw_connection(
     }
 }
 
-fn node_color_for(theme: &UiTheme, map: &MindMap, id: Uuid, fallback: Option<NodeColor>) -> Color {
-    fallback
-        .or_else(|| map.effective_foreground(id))
-        .map(|color| theme.node_color(color))
-        .unwrap_or_else(|| theme.branch_color(branch_index(map, id)))
-}
-
 fn draw_minimap(
     app: &App,
     editor: &EditorState,
@@ -567,7 +524,18 @@ fn draw_minimap(
             .project(node.rect.center_x(), node.rect.center_y());
         let (x, y) = map_point(cx, cy);
         let selected = *id == editor.selected;
-        let color = node_color_for(theme, &editor.map, *id, None);
+        let color = editor
+            .map
+            .get(*id)
+            .map(|source| {
+                theme.rgb(
+                    theme
+                        .rgb
+                        .node_colors(&editor.map, source)
+                        .line_on(theme.rgb.surface),
+                )
+            })
+            .unwrap_or(theme.accent);
         let style = Style::default()
             .fg(if selected {
                 theme.focus_colors().0
@@ -872,6 +840,7 @@ pub fn minimap_rect(canvas: Rect, editor: &EditorState) -> Option<Rect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::NodeColor;
 
     #[test]
     fn detail_levels_are_bounded() {

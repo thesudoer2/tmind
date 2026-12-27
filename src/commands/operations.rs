@@ -521,6 +521,19 @@ pub fn set_colors(
     color: Option<NodeColor>,
     branch: bool,
 ) -> Result<Vec<EditCommand>> {
+    set_colors_with_fill(map, roots, slot, color, None, branch)
+}
+
+/// A paired preset changes both fields in the same style edit, including on
+/// overlapping marked branches. A default pair clears both overrides.
+pub(crate) fn set_colors_with_fill(
+    map: &MindMap,
+    roots: impl IntoIterator<Item = Uuid>,
+    slot: ColorSlot,
+    color: Option<NodeColor>,
+    fill: Option<NodeColor>,
+    branch: bool,
+) -> Result<Vec<EditCommand>> {
     let mut pending: Vec<_> = roots.into_iter().collect();
     let mut visited = HashSet::new();
     let mut commands = Vec::new();
@@ -534,8 +547,11 @@ pub fn set_colors(
         }
         let mut after = node.style.clone();
         match slot {
-            ColorSlot::Foreground => {
+            ColorSlot::Pair | ColorSlot::Foreground => {
                 after.foreground = color;
+                if slot == ColorSlot::Pair {
+                    after.background = fill;
+                }
                 if color.is_none() {
                     after.inherit_color = true;
                 }
@@ -566,6 +582,7 @@ pub fn set_branch_color(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColorSlot {
+    Pair,
     Foreground,
     Background,
     Border,
@@ -573,7 +590,8 @@ pub enum ColorSlot {
 }
 
 impl ColorSlot {
-    pub const ALL: [ColorSlot; 4] = [
+    pub const ALL: [ColorSlot; 5] = [
+        ColorSlot::Pair,
         ColorSlot::Foreground,
         ColorSlot::Background,
         ColorSlot::Border,
@@ -582,6 +600,7 @@ impl ColorSlot {
 
     pub fn label(self) -> &'static str {
         match self {
+            ColorSlot::Pair => "Pair",
             ColorSlot::Foreground => "Text",
             ColorSlot::Background => "Fill",
             ColorSlot::Border => "Border",
@@ -591,16 +610,18 @@ impl ColorSlot {
 
     pub fn next(self) -> Self {
         match self {
+            ColorSlot::Pair => ColorSlot::Foreground,
             ColorSlot::Foreground => ColorSlot::Background,
             ColorSlot::Background => ColorSlot::Border,
             ColorSlot::Border => ColorSlot::Connection,
-            ColorSlot::Connection => ColorSlot::Foreground,
+            ColorSlot::Connection => ColorSlot::Pair,
         }
     }
 
     pub fn previous(self) -> Self {
         match self {
-            ColorSlot::Foreground => ColorSlot::Connection,
+            ColorSlot::Pair => ColorSlot::Connection,
+            ColorSlot::Foreground => ColorSlot::Pair,
             ColorSlot::Background => ColorSlot::Foreground,
             ColorSlot::Border => ColorSlot::Background,
             ColorSlot::Connection => ColorSlot::Border,

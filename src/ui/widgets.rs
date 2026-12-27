@@ -4,6 +4,7 @@
 //! dialogs use small reusable helpers. Every interactive element records a
 //! [`UiHit`] so mouse handling never duplicates layout maths.
 
+use crate::commands::ColorSlot;
 use crate::editing::TextArea;
 use crate::input::Action;
 use crate::layout::NodeIndicator;
@@ -28,6 +29,7 @@ pub enum UiHit {
     Action(Action),
     /// A row inside the active picker/dialog list.
     Row(usize),
+    ColorSlot(ColorSlot),
     /// A dialog button.
     Button(Button),
     /// The notes panel.

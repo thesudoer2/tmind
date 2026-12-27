@@ -20,8 +20,6 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::Frame;
 use std::path::PathBuf;
 
-const SLOT_ROW_BASE: usize = 100;
-
 /// Render the active overlay. Returns the text cursor position, if any.
 pub fn render(
     app: &App,
@@ -576,31 +574,6 @@ fn confirm(
 // Color picker
 // ---------------------------------------------------------------------------
 
-fn color_label(index: usize) -> String {
-    if index == ColorPickerState::DEFAULT_INDEX {
-        "Default".to_string()
-    } else if index == ColorPickerState::CUSTOM_INDEX {
-        "Custom…".to_string()
-    } else {
-        NamedColor::ALL
-            .get(index.saturating_sub(ColorPickerState::FIRST_NAMED))
-            .map(|color| color.label().to_string())
-            .unwrap_or_else(|| "Color".to_string())
-    }
-}
-
-fn color_swatch(index: usize) -> Option<Color> {
-    if index == ColorPickerState::CUSTOM_INDEX || index == ColorPickerState::DEFAULT_INDEX {
-        None
-    } else {
-        NamedColor::ALL
-            .get(index.saturating_sub(ColorPickerState::FIRST_NAMED))
-            .map(|color| {
-                crate::themes::to_tui(color.rgb(), crate::themes::ColorCapability::TrueColor)
-            })
-    }
-}
-
 fn color_picker(
     app: &App,
     frame: &mut Frame,
@@ -609,8 +582,9 @@ fn color_picker(
     hits: &mut Vec<(Rect, UiHit)>,
 ) -> Option<(u16, u16)> {
     let theme = &app.ui_theme;
-    let rect = dialog_rect(area, 64, 20);
-    panel(frame, rect, "Choose a color", theme, true);
+    let rect = centered(area, 72, 20);
+    let title = format!("Choose a color · {}", app.theme.name);
+    panel(frame, rect, &title, theme, true);
     let inner = Rect {
         x: rect.x + 2,
         y: rect.y + 1,
@@ -652,17 +626,7 @@ fn color_picker(
     );
     if matches!(state.target, crate::app::ColorTarget::Node(_)) {
         let mut x = inner.x;
-        let label_text = "Slot: ";
-        put_text(
-            frame.buffer_mut(),
-            inner,
-            x,
-            inner.y + 1,
-            label_text,
-            Style::default().fg(theme.muted).bg(theme.surface),
-        );
-        x += display_width(label_text) as u16;
-        for (index, slot) in crate::commands::ColorSlot::ALL.iter().enumerate() {
+        for slot in crate::commands::ColorSlot::ALL {
             let text = format!(" {} ", slot.label());
             let width = display_width(&text) as u16;
             if x + width > inner.x + inner.width {
@@ -674,19 +638,24 @@ fn color_picker(
                 width,
                 height: 1,
             };
-            let selected = state.slot == *slot;
+            let selected = state.slot == slot;
+            let focused = selected && state.focus == ColorFocus::Slot;
             frame.render_widget(
                 ratatui::widgets::Paragraph::new(text).style(if selected {
                     Style::default()
                         .fg(theme.on_selection)
-                        .bg(theme.accent)
-                        .add_modifier(Modifier::BOLD)
+                        .bg(theme.selection_bg)
+                        .add_modifier(if focused {
+                            Modifier::BOLD | Modifier::UNDERLINED
+                        } else {
+                            Modifier::BOLD
+                        })
                 } else {
                     Style::default().fg(theme.foreground).bg(theme.surface_alt)
                 }),
                 rect,
             );
-            record(hits, rect, UiHit::Row(SLOT_ROW_BASE + index));
+            record(hits, rect, UiHit::ColorSlot(slot));
             x += width + 1;
         }
     } else {
@@ -700,78 +669,92 @@ fn color_picker(
         );
     }
 
-    let columns = 4u16;
-    let cell_width = inner.width / columns;
-    let grid_y = inner.y + 3;
-    for index in 0..=ColorPickerState::CUSTOM_INDEX {
-        let row = (index / columns as usize) as u16;
-        let col = (index % columns as usize) as u16;
+    let hint = if state.focus == ColorFocus::Slot {
+        "← → change slot · Enter choose colors"
+    } else if state.slot == crate::commands::ColorSlot::Pair {
+        "Pair sets text and fill · Tab change slot · Enter apply"
+    } else {
+        "Arrows choose · Tab change focus · Enter apply"
+    };
+    label(
+        frame,
+        Rect::new(inner.x, inner.y + 2, inner.width, 1),
+        hint,
+        theme,
+    );
+    let columns = ColorPickerState::columns(area.width);
+    let cell_width = inner.width / columns as u16;
+    let rows = usize::from(inner.height.saturating_sub(7));
+    let selected_row = state.index / columns;
+    let first = selected_row.saturating_add(1).saturating_sub(rows) * columns;
+    let last = (first + columns * rows).min(state.custom_index() + 1);
+    for index in first..last {
+        let row = ((index - first) / columns) as u16;
+        let col = (index % columns) as u16;
         let cell = Rect {
             x: inner.x + col * cell_width,
-            y: grid_y + row,
+            y: inner.y + 3 + row,
             width: cell_width.saturating_sub(1),
             height: 1,
         };
-        if cell.y >= inner.y + inner.height.saturating_sub(5) {
-            break;
-        }
         let selected = index == state.index;
-        let focused = selected && state.focus == ColorFocus::Palette;
-        let bg = if selected {
-            if focused {
-                theme.accent
+        let (name, style) = if let Some(color) = state.color(index) {
+            let name = if index < state.first_named() {
+                state.suggestions[index - 1].0.clone()
             } else {
-                theme.selection_bg
-            }
-        } else {
-            theme.surface
-        };
-        let fg = if selected && focused {
-            theme.on_selection
-        } else if selected {
-            theme.selection
-        } else {
-            theme.foreground
-        };
-        fill(frame, cell, Style::default().fg(fg).bg(bg));
-        let marker = if index == ColorPickerState::CUSTOM_INDEX {
-            "✎"
-        } else if index == ColorPickerState::DEFAULT_INDEX {
-            "◌"
-        } else {
-            "■"
-        };
-        let swatch_color = color_swatch(index).unwrap_or(fg);
-        put_text(
-            frame.buffer_mut(),
-            cell,
-            cell.x,
-            cell.y,
-            marker,
-            Style::default()
-                .fg(if selected { fg } else { swatch_color })
-                .bg(bg),
-        );
-        put_text(
-            frame.buffer_mut(),
-            cell,
-            cell.x + 2,
-            cell.y,
-            &truncate_to_width(
-                &color_label(index),
-                cell.width.saturating_sub(2) as usize,
-                true,
-            ),
-            Style::default().fg(fg).bg(bg).add_modifier(if selected {
-                Modifier::BOLD
+                color.label()
+            };
+            let pair = if state.slot == crate::commands::ColorSlot::Background {
+                crate::themes::ColorPair {
+                    text: app.theme.foreground,
+                    fill: color.rgb(),
+                }
             } else {
-                Modifier::empty()
-            }),
-        );
+                app.theme.pair_for(color.rgb())
+            };
+            let (ink, fill) = theme.node_pair(pair);
+            (name, Style::default().fg(ink).bg(fill))
+        } else {
+            let name = if index == ColorPickerState::DEFAULT_INDEX {
+                "Default"
+            } else {
+                "Custom…"
+            };
+            (
+                name.to_string(),
+                Style::default().fg(theme.foreground).bg(theme.surface_alt),
+            )
+        };
+        let marker = if selected && state.focus == ColorFocus::Palette {
+            "›"
+        } else {
+            " "
+        };
+        let text = crate::text::pad_to_width(&format!("{marker} {name}"), cell.width as usize);
+        let style = if selected && state.focus == ColorFocus::Palette {
+            style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        } else {
+            style
+        };
+        put_text(frame.buffer_mut(), cell, cell.x, cell.y, &text, style);
         record(hits, cell, UiHit::Row(index));
     }
 
     let custom_y = inner.y + inner.height.saturating_sub(5);
+    if let Some(color) = state.color(state.index) {
+        let preview = if state.slot == crate::commands::ColorSlot::Pair {
+            let pair = app.theme.pair_for(color.rgb());
+            format!("Text {}   Fill {}", pair.text, pair.fill)
+        } else {
+            format!("{} {}", state.slot.label(), color.rgb())
+        };
+        label(
+            frame,
+            Rect::new(inner.x, custom_y.saturating_sub(1), inner.width, 1),
+            &preview,
+            theme,
+        );
+    }
     put_text(
         frame.buffer_mut(),
         inner,
@@ -794,6 +777,7 @@ fn color_picker(
         theme,
         "#rrggbb, blue, orange…",
     );
+    record(hits, custom_area, UiHit::Row(state.custom_index()));
     if let Some(error) = &state.error {
         error_line(
             frame,

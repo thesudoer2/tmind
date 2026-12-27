@@ -95,42 +95,14 @@ impl NodeSizer for SvgSizer {
     }
 }
 
-fn node_color(map: &MindMap, node: &Node, theme: &Theme) -> Rgb {
-    if let Some(color) = node.style.foreground {
-        return color.rgb();
-    }
-    if let Some(color) = map.effective_foreground(node.id) {
-        return color.rgb();
-    }
-    if node.id == map.root_id {
-        return theme.root;
-    }
-    let top = map.top_level_ancestor(node.id);
-    let index = map
-        .children(map.root_id)
-        .ok()
-        .and_then(|children| children.iter().position(|child| *child == top))
-        .unwrap_or(0);
-    if theme.palette.is_empty() {
-        theme.accent
-    } else {
-        theme.palette[index % theme.palette.len()]
-    }
-}
-
 fn connection_color(map: &MindMap, connection: &LayoutConnection, theme: &Theme) -> Rgb {
-    map.get(connection.child)
-        .and_then(|node| node.style.connection)
+    let Some(node) = map.get(connection.child) else {
+        return theme.connection;
+    };
+    node.style
+        .connection
         .map(NodeColor::rgb)
-        .or_else(|| {
-            map.effective_connection_color(connection.child)
-                .map(NodeColor::rgb)
-        })
-        .unwrap_or_else(|| {
-            map.get(connection.child)
-                .map(|node| node_color(map, node, theme))
-                .unwrap_or(theme.connection)
-        })
+        .unwrap_or_else(|| theme.node_colors(map, node).line_on(theme.background))
 }
 
 fn connection_path(connection: &LayoutConnection, style: ConnectionStyle) -> String {
@@ -172,16 +144,9 @@ fn render_node(
         return;
     };
     let rect = layout_node.rect;
-    let color = node_color(map, node, theme);
-    let fill = node
-        .style
-        .background
-        .map(NodeColor::rgb)
-        .unwrap_or(if node.id == map.root_id {
-            theme.surface_alt
-        } else {
-            theme.surface
-        });
+    let colors = theme.node_colors(map, node);
+    let color = colors.readable_text();
+    let fill = colors.fill;
     let border = node.style.border.map(NodeColor::rgb).unwrap_or(color);
     let is_root = node.id == map.root_id;
     let radius = if is_root { 10 } else { 7 };
@@ -259,7 +224,7 @@ fn render_node(
             let _ = writeln!(
                 out,
                 "    <text x=\"{text_x:.1}\" y=\"{y:.1}\" fill=\"{}\" font-size=\"{DESC_FONT}\" text-anchor=\"start\" opacity=\"0.82\">",
-                theme.muted.hex()
+                color.hex()
             );
             for (index, line) in lines.iter().enumerate() {
                 let _ = writeln!(

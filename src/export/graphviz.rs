@@ -24,29 +24,6 @@ fn node_id(id: Uuid) -> String {
     format!("n_{}", id.simple())
 }
 
-fn node_color(map: &MindMap, id: Uuid, theme: &Theme) -> crate::domain::Rgb {
-    if let Some(color) = map.get(id).and_then(|node| node.style.foreground) {
-        return color.rgb();
-    }
-    if let Some(color) = map.effective_foreground(id) {
-        return color.rgb();
-    }
-    if id == map.root_id {
-        return theme.root;
-    }
-    let top = map.top_level_ancestor(id);
-    let index = map
-        .children(map.root_id)
-        .ok()
-        .and_then(|children| children.iter().position(|child| *child == top))
-        .unwrap_or(0);
-    theme
-        .palette
-        .get(index % theme.palette.len().max(1))
-        .copied()
-        .unwrap_or(theme.accent)
-}
-
 pub fn render(map: &MindMap, settings: &ExportSettings, current_theme: &Theme) -> String {
     let theme = settings.theme.resolve(current_theme);
     let rankdir = match map.layout {
@@ -74,17 +51,10 @@ pub fn render(map: &MindMap, settings: &ExportSettings, current_theme: &Theme) -
     for id in map.subtree_ids(map.root_id).unwrap_or_default() {
         let Some(node) = map.get(id) else { continue };
         let is_root = id == map.root_id;
-        let text = node_color(map, id, &theme);
+        let colors = theme.node_colors(map, node);
+        let text = colors.readable_text();
         let border = node.style.border.map(NodeColor::rgb).unwrap_or(text);
-        let fill = node
-            .style
-            .background
-            .map(NodeColor::rgb)
-            .unwrap_or(if is_root {
-                theme.surface_alt
-            } else {
-                theme.surface
-            });
+        let fill = colors.fill;
         let mut label = node.title.clone();
         if node.collapsed && !node.children.is_empty() {
             label.push_str(&format!("\\n[+{} hidden]", map.descendant_count(node.id)));
@@ -108,8 +78,15 @@ pub fn render(map: &MindMap, settings: &ExportSettings, current_theme: &Theme) -
         if node.collapsed {
             continue;
         }
-        let color = node_color(map, id, &theme);
         for child in &node.children {
+            let Some(target) = map.get(*child) else {
+                continue;
+            };
+            let color = target
+                .style
+                .connection
+                .map(NodeColor::rgb)
+                .unwrap_or_else(|| theme.node_colors(map, target).line_on(theme.background));
             out.push_str(&format!(
                 "  {} -> {} [color=\"{}\"];\n",
                 node_id(id),
