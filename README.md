@@ -470,18 +470,22 @@ pushes to `master`, version tags, and manual runs. After the checks pass,
 download the Debian package, portable archive, and `SHA256SUMS` from the
 `tmind-linux-x86_64` workflow artifact.
 
-Pushing a tag such as `v0.4.0` publishes those files as a GitHub release
-when the tag matches the version in `Cargo.toml`. To build the files locally,
-install the Rust musl target and documentation, then run the packaging script
-with Python 3 and `dpkg-deb` available.
+Use [the release script](scripts/release.py) with tracked changes committed and
+Python 3, `dpkg-deb`, the coverage tools above, and the Rust musl target
+and documentation installed. Supplying a new version updates the manifest,
+lockfile and installation examples, runs the checks, verifies the packages
+and commits the bump locally. Omit the version to rebuild the current one.
 
 ```bash
 rustup target add x86_64-unknown-linux-musl
 rustup component add rust-docs
-python3 scripts/package-linux.py
-cd target/release-assets
-sha256sum -c SHA256SUMS
+python3 scripts/release.py 0.4.0
 ```
+
+The script writes the packages and checksums to `target/release-assets/`.
+To publish a prepared version, run `python3 scripts/release.py --publish`
+from `master`. This pushes `master` and the matching tag to `origin` together.
+GitHub Actions publishes the release after the tagged build passes.
 
 ## Known limitations
 
