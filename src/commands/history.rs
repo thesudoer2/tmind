@@ -1,8 +1,9 @@
 //! Undo/redo history built from reversible command batches.
 
 use super::operations::EditCommand;
-use crate::domain::MindMap;
+use crate::domain::{MindMap, NodeStyle};
 use crate::error::Result;
+use uuid::Uuid;
 
 /// One undoable transaction. Both directions are stored so undo and redo do
 /// not have to reconstruct snapshots.
@@ -62,6 +63,23 @@ impl History {
 
     pub fn redo_label(&self) -> Option<&str> {
         self.redo.last().map(|entry| entry.label.as_str())
+    }
+
+    /// The actual styles written by the last successful edit, undo or redo.
+    pub(crate) fn last_style_changes(&self, undone: bool) -> Vec<(Uuid, &NodeStyle)> {
+        let commands = if undone {
+            self.redo.last().map(|entry| &entry.undo)
+        } else {
+            self.undo.last().map(|entry| &entry.redo)
+        };
+        commands
+            .into_iter()
+            .flatten()
+            .filter_map(|command| match command {
+                EditCommand::SetStyle { id, after, .. } => Some((*id, after)),
+                _ => None,
+            })
+            .collect()
     }
 
     pub fn record(

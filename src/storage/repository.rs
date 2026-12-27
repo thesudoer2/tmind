@@ -2,13 +2,24 @@
 
 use super::persistence::{atomic_write, load_map_file, save_map_file, temp_sibling, MapFile};
 use crate::config::Paths;
-use crate::domain::{MindMap, NodeColor, Rgb};
+use crate::domain::{MindMap, NodeColor, NodeStyle, Rgb};
 use crate::error::{AppError, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
+
+const RECENT_COLOR_LIMIT: usize = 20;
+
+/// One swatch can represent several nodes. Keep their IDs so a later edit
+/// replaces only the edited node's previous combination.
+#[derive(Debug, Serialize, Deserialize)]
+struct RecentStyle {
+    style: NodeStyle,
+    nodes: BTreeSet<Uuid>,
+}
 
 /// Lightweight map metadata for the home screen.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -139,6 +150,55 @@ impl Store {
         let contents = serde_json::to_string_pretty(&values)?;
         atomic_write(
             &self.paths.data_dir.join("custom-colors.json"),
+            contents.as_bytes(),
+        )
+    }
+
+    fn recent_styles(&self) -> Result<Vec<RecentStyle>> {
+        let path = self.paths.data_dir.join("recent-colors.json");
+        match fs::read_to_string(path) {
+            Ok(contents) => Ok(serde_json::from_str(&contents)?),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    pub fn recent_colors(&self) -> Result<Vec<NodeStyle>> {
+        Ok(self
+            .recent_styles()?
+            .into_iter()
+            .map(|entry| entry.style)
+            .collect())
+    }
+
+    pub fn remember_node_colors(&self, changes: &[(Uuid, &NodeStyle)]) -> Result<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let mut recent = self.recent_styles()?;
+        let changed: BTreeSet<_> = changes.iter().map(|(id, _)| *id).collect();
+        recent.retain_mut(|entry| {
+            entry.nodes.retain(|id| !changed.contains(id));
+            !entry.nodes.is_empty()
+        });
+        for &(id, style) in changes {
+            if style.is_default() {
+                continue;
+            }
+            let mut entry = match recent.iter().position(|entry| entry.style == *style) {
+                Some(index) => recent.remove(index),
+                None => RecentStyle {
+                    style: style.clone(),
+                    nodes: BTreeSet::new(),
+                },
+            };
+            entry.nodes.insert(id);
+            recent.insert(0, entry);
+            recent.truncate(RECENT_COLOR_LIMIT);
+        }
+        let contents = serde_json::to_string_pretty(&recent)?;
+        atomic_write(
+            &self.paths.data_dir.join("recent-colors.json"),
             contents.as_bytes(),
         )
     }
@@ -523,6 +583,32 @@ mod tests {
         let loaded = store.load(map.id).unwrap();
         assert_eq!(loaded.map.name, "Alpha");
         assert!(loaded.recovered_from.is_none());
+    }
+
+    #[test]
+    fn recent_colors_keep_only_the_newest_distinct_combinations() {
+        let (_dir, store) = store();
+        let styles: Vec<_> = (0..=RECENT_COLOR_LIMIT)
+            .map(|r| NodeStyle {
+                background: Some(NodeColor::Rgb {
+                    r: r as u8,
+                    g: 0,
+                    b: 0,
+                }),
+                ..NodeStyle::default()
+            })
+            .collect();
+        let changes: Vec<_> = styles.iter().map(|style| (Uuid::new_v4(), style)).collect();
+        store.remember_node_colors(&changes).unwrap();
+        let mut recent = store.recent_colors().unwrap();
+        assert_eq!(recent.len(), RECENT_COLOR_LIMIT);
+        assert_eq!(recent.first(), styles.last());
+        assert_eq!(recent.last(), styles.get(1));
+        store
+            .remember_node_colors(&[(changes[RECENT_COLOR_LIMIT].0, &NodeStyle::default())])
+            .unwrap();
+        recent.remove(0);
+        assert_eq!(store.recent_colors().unwrap(), recent);
     }
 
     #[test]

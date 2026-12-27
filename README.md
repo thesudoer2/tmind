@@ -263,12 +263,15 @@ when focus moves away.
 1. Focus a node and press `v` to mark it. A **✓** appears on its top edge.
 2. Navigate with the arrows or `hjkl` and press `v` on more nodes. You can also
    Ctrl-click nodes, or choose **Mark / unmark node** in the context menu.
-3. Press `c` to open the color picker on **Pair** for text and background.
-   Use `←` or `→` to choose **Text**, **Fill**, **Border**, or **Line** instead.
-   Press `Tab` to choose a swatch with the arrows, then `Tab` again to type
-   or paste a custom color. `Shift+Tab` moves backward. Press `Enter` to apply
-   the color. Use `Shift+C` to
-   include their descendants. Overlapping branches are recolored once.
+3. Press `c` to open the color picker. The first slot, **Recently**, shows
+   saved combinations. Press `Tab`, choose a combination with `↑` or `↓`,
+   then press `Enter` to apply all four colors. You can also click a row.
+   The picker starts on **Pair** when the list is empty.
+   Use `←` or `→` to choose **Pair** for text and background, or edit
+   **Text**, **Fill**, **Border**, or **Line** individually. Press `Tab`
+   to choose a swatch, then `Tab` again to type or paste a custom color.
+   `Shift+Tab` moves backward. Press `Enter` to apply the color.
+   Use `Shift+C` to include descendants. Overlapping branches are recolored once.
 4. Press `u` to undo the whole color change, or `Ctrl+R` to redo it. Press
    `Esc` in the editor to clear the marks.
 
@@ -312,6 +315,9 @@ text and fill pairs from the sample FreeMind map, including Lavender, Mint,
 and Peach. The picker also offers named colors and custom `#rrggbb` values.
 Applied custom colors appear as reusable swatches across maps and sessions
 in the same data directory. Each color is saved once.
+**Recently** keeps the 20 most recent distinct node color combinations across
+maps and sessions. Editing a node's text, fill, border, or line updates its
+entry. Nodes with matching colors share a row.
 Choose **Default** to clear the selected override. Explicit fills are saved
 with the map and carried into FreeMind, SVG, and Graphviz exports.
 
@@ -327,6 +333,7 @@ Paths follow XDG conventions:
 ~/.config/tmind/config.toml
 ~/.local/share/tmind/
 ├── custom-colors.json
+├── recent-colors.json
 ├── maps/<uuid>.json
 └── backups/
 ```

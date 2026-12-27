@@ -534,18 +534,7 @@ pub(crate) fn set_colors_with_fill(
     fill: Option<NodeColor>,
     branch: bool,
 ) -> Result<Vec<EditCommand>> {
-    let mut pending: Vec<_> = roots.into_iter().collect();
-    let mut visited = HashSet::new();
-    let mut commands = Vec::new();
-    while let Some(node_id) = pending.pop() {
-        if !visited.insert(node_id) {
-            continue;
-        }
-        let node = map.node(node_id)?;
-        if branch {
-            pending.extend(node.children.iter().rev().copied());
-        }
-        let mut after = node.style.clone();
+    edit_styles(map, roots, branch, |after| {
         match slot {
             ColorSlot::Pair | ColorSlot::Foreground => {
                 after.foreground = color;
@@ -559,7 +548,47 @@ pub(crate) fn set_colors_with_fill(
             ColorSlot::Background => after.background = color,
             ColorSlot::Border => after.border = color,
             ColorSlot::Connection => after.connection = color,
+            ColorSlot::Recently => {
+                return Err(AppError::invalid(
+                    "a recent combination requires a complete node style",
+                ))
+            }
         }
+        Ok(())
+    })
+}
+
+pub(crate) fn apply_node_style(
+    map: &MindMap,
+    roots: impl IntoIterator<Item = Uuid>,
+    style: &NodeStyle,
+    branch: bool,
+) -> Result<Vec<EditCommand>> {
+    edit_styles(map, roots, branch, |after| {
+        after.clone_from(style);
+        Ok(())
+    })
+}
+
+fn edit_styles(
+    map: &MindMap,
+    roots: impl IntoIterator<Item = Uuid>,
+    branch: bool,
+    edit: impl Fn(&mut NodeStyle) -> Result<()>,
+) -> Result<Vec<EditCommand>> {
+    let mut pending: Vec<_> = roots.into_iter().collect();
+    let mut visited = HashSet::new();
+    let mut commands = Vec::new();
+    while let Some(node_id) = pending.pop() {
+        if !visited.insert(node_id) {
+            continue;
+        }
+        let node = map.node(node_id)?;
+        if branch {
+            pending.extend(node.children.iter().rev().copied());
+        }
+        let mut after = node.style.clone();
+        edit(&mut after)?;
         if after != node.style {
             commands.push(EditCommand::SetStyle {
                 id: node_id,
@@ -582,6 +611,7 @@ pub fn set_branch_color(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColorSlot {
+    Recently,
     Pair,
     Foreground,
     Background,
@@ -590,7 +620,8 @@ pub enum ColorSlot {
 }
 
 impl ColorSlot {
-    pub const ALL: [ColorSlot; 5] = [
+    pub const ALL: [ColorSlot; 6] = [
+        ColorSlot::Recently,
         ColorSlot::Pair,
         ColorSlot::Foreground,
         ColorSlot::Background,
@@ -600,6 +631,7 @@ impl ColorSlot {
 
     pub fn label(self) -> &'static str {
         match self {
+            ColorSlot::Recently => "Recently",
             ColorSlot::Pair => "Pair",
             ColorSlot::Foreground => "Text",
             ColorSlot::Background => "Fill",
@@ -610,17 +642,19 @@ impl ColorSlot {
 
     pub fn next(self) -> Self {
         match self {
+            ColorSlot::Recently => ColorSlot::Pair,
             ColorSlot::Pair => ColorSlot::Foreground,
             ColorSlot::Foreground => ColorSlot::Background,
             ColorSlot::Background => ColorSlot::Border,
             ColorSlot::Border => ColorSlot::Connection,
-            ColorSlot::Connection => ColorSlot::Pair,
+            ColorSlot::Connection => ColorSlot::Recently,
         }
     }
 
     pub fn previous(self) -> Self {
         match self {
-            ColorSlot::Pair => ColorSlot::Connection,
+            ColorSlot::Recently => ColorSlot::Connection,
+            ColorSlot::Pair => ColorSlot::Recently,
             ColorSlot::Foreground => ColorSlot::Pair,
             ColorSlot::Background => ColorSlot::Foreground,
             ColorSlot::Border => ColorSlot::Background,

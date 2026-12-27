@@ -4,14 +4,14 @@
 //! opening) funnels through this module. Rendering lives in [`crate::ui`] and
 //! only reads application state.
 
-use crate::commands::operations::set_colors_with_fill;
+use crate::commands::operations::{apply_node_style, set_colors_with_fill};
 use crate::commands::{
     create_child, create_sibling, delete_node, duplicate_node, edit_description, edit_title,
     expand_to_depth, history, move_node, paste_subtree, reorder_sibling, reveal_ancestors,
     set_all_folded, set_collapsed_branch, set_colors, toggle_fold, ColorSlot, EditCommand,
 };
 use crate::config::{Config, Paths};
-use crate::domain::{MindMap, NamedColor, NodeColor, Rgb, SearchHit, SubtreeSnapshot};
+use crate::domain::{MindMap, NamedColor, NodeColor, NodeStyle, Rgb, SearchHit, SubtreeSnapshot};
 use crate::editing::TextArea;
 use crate::error::{AppError, Result};
 use crate::export::{
@@ -475,6 +475,7 @@ pub struct ColorPickerState {
     pub index: usize,
     pub suggestions: Vec<(String, ColorPair)>,
     pub saved_colors: Vec<Rgb>,
+    pub recent_colors: Vec<NodeStyle>,
     pub custom: TextArea,
     pub error: Option<String>,
 }
@@ -492,13 +493,14 @@ impl ColorPickerState {
             } else {
                 ColorFocus::Palette
             },
-            index: 1,
+            index: usize::from(slot != ColorSlot::Recently),
             suggestions: if matches!(target, ColorTarget::Node(_)) {
                 theme.suggestions()
             } else {
                 Vec::new()
             },
             saved_colors: Vec::new(),
+            recent_colors: Vec::new(),
             custom: TextArea::single_line(""),
             error: None,
         }
@@ -518,6 +520,14 @@ impl ColorPickerState {
 
     pub fn columns(width: u16) -> usize {
         usize::from((width.saturating_sub(6) / 14).clamp(1, 4))
+    }
+
+    fn row_stride(&self, width: u16) -> usize {
+        if self.slot == ColorSlot::Recently {
+            1
+        } else {
+            Self::columns(width)
+        }
     }
 
     pub fn color(&self, index: usize) -> Option<NodeColor> {
@@ -545,7 +555,10 @@ impl ColorPickerState {
     }
 
     fn select(&mut self, index: usize) {
-        if index >= self.custom_index() {
+        if self.slot == ColorSlot::Recently {
+            self.index = index.min(self.recent_colors.len().saturating_sub(1));
+            self.focus = ColorFocus::Palette;
+        } else if index >= self.custom_index() {
             self.focus = ColorFocus::Custom;
         } else {
             self.index = index;
@@ -554,9 +567,19 @@ impl ColorPickerState {
         self.error = None;
     }
 
+    fn select_slot(&mut self, slot: ColorSlot) {
+        if self.slot != slot && (slot == ColorSlot::Recently || self.slot == ColorSlot::Recently) {
+            self.index = usize::from(slot != ColorSlot::Recently);
+        }
+        self.slot = slot;
+        self.error = None;
+    }
+
     fn cycle_focus(&mut self, backwards: bool) {
         let has_slots = matches!(self.target, ColorTarget::Node(_));
         self.focus = match (self.focus, backwards) {
+            (ColorFocus::Palette, _) if self.slot == ColorSlot::Recently => ColorFocus::Slot,
+            (ColorFocus::Slot, _) if self.slot == ColorSlot::Recently => ColorFocus::Palette,
             (ColorFocus::Custom, false) | (ColorFocus::Palette, true) if has_slots => {
                 ColorFocus::Slot
             }
@@ -1931,22 +1954,32 @@ impl App {
             KeyCode::Esc => return false,
             KeyCode::Tab | KeyCode::BackTab => state.cycle_focus(key.code == KeyCode::BackTab),
             KeyCode::Left => match state.focus {
-                ColorFocus::Slot => state.slot = state.slot.previous(),
+                ColorFocus::Slot => state.select_slot(state.slot.previous()),
                 ColorFocus::Palette => state.select(state.index.saturating_sub(1)),
                 ColorFocus::Custom => state.custom.move_left(false, false),
             },
             KeyCode::Right => match state.focus {
-                ColorFocus::Slot => state.slot = state.slot.next(),
+                ColorFocus::Slot => state.select_slot(state.slot.next()),
                 ColorFocus::Palette => state.select(state.index + 1),
                 ColorFocus::Custom => state.custom.move_right(false, false),
             },
-            KeyCode::Up if state.focus == ColorFocus::Palette => {
-                let columns = ColorPickerState::columns(self.last_area.width);
-                state.select(state.index.saturating_sub(columns));
+            KeyCode::Up
+                if state.focus == ColorFocus::Palette || state.slot == ColorSlot::Recently =>
+            {
+                state.select(
+                    state
+                        .index
+                        .saturating_sub(state.row_stride(self.last_area.width)),
+                );
             }
-            KeyCode::Down if state.focus == ColorFocus::Palette => {
-                let columns = ColorPickerState::columns(self.last_area.width);
-                state.select(state.index + columns);
+            KeyCode::Down
+                if state.focus == ColorFocus::Palette || state.slot == ColorSlot::Recently =>
+            {
+                state.select(state.index + state.row_stride(self.last_area.width));
+            }
+            KeyCode::Home if state.slot == ColorSlot::Recently => state.select(0),
+            KeyCode::End if state.slot == ColorSlot::Recently => {
+                state.select(state.recent_colors.len().saturating_sub(1))
             }
             KeyCode::Enter if state.focus == ColorFocus::Slot => state.focus = ColorFocus::Palette,
             KeyCode::Enter => {
@@ -1973,7 +2006,17 @@ impl App {
     }
 
     fn apply_color(&mut self, state: &ColorPickerState) -> bool {
-        let color = if state.focus == ColorFocus::Custom {
+        let recent = if state.slot == ColorSlot::Recently {
+            let Some(style) = state.recent_colors.get(state.index) else {
+                return false;
+            };
+            Some(style)
+        } else {
+            None
+        };
+        let color = if recent.is_some() {
+            None
+        } else if state.focus == ColorFocus::Custom {
             match NodeColor::parse(&state.custom.text) {
                 Some(color) => Some(color),
                 None => {
@@ -1995,7 +2038,9 @@ impl App {
                     } else {
                         editor.marked.iter().copied().collect()
                     };
-                    if state.slot == ColorSlot::Pair {
+                    if let Some(style) = recent {
+                        apply_node_style(&editor.map, roots, style, state.branch)
+                    } else if state.slot == ColorSlot::Pair {
                         let fill = color
                             .map(|ink| NodeColor::from_rgb(self.theme.pair_for(ink.rgb()).fill));
                         set_colors_with_fill(
@@ -2028,6 +2073,7 @@ impl App {
                             } else {
                                 "Node colors updated"
                             });
+                            self.remember_node_colors(false);
                         }
                         true
                     }
@@ -2063,6 +2109,15 @@ impl App {
             }
         }
         applied
+    }
+
+    fn remember_node_colors(&mut self, undone: bool) {
+        if let Some(editor) = &self.editor {
+            let changes = editor.history.last_style_changes(undone);
+            if let Err(err) = self.store.remember_node_colors(&changes) {
+                self.warn(format!("Could not save recent colors: {err}"));
+            }
+        }
     }
 
     fn handle_export_key(&mut self, state: &mut ExportState, key: KeyEvent) -> bool {
@@ -2819,6 +2874,17 @@ impl App {
 
     fn open_color_picker(&mut self, target: ColorTarget, slot: ColorSlot, branch: bool) {
         let mut picker = ColorPickerState::new(target, slot, branch, &self.theme);
+        if matches!(target, ColorTarget::Node(_)) {
+            match self.store.recent_colors() {
+                Ok(colors) => {
+                    picker.recent_colors = colors;
+                    if !picker.recent_colors.is_empty() {
+                        picker.select_slot(ColorSlot::Recently);
+                    }
+                }
+                Err(err) => picker.error = Some(format!("Could not load recent colors: {err}")),
+            }
+        }
         match self.store.custom_colors() {
             Ok(colors) => picker.saved_colors = colors,
             Err(err) => picker.error = Some(format!("Could not load custom colors: {err}")),
@@ -3033,6 +3099,7 @@ impl App {
                 }
                 self.sync_editor_layout();
                 self.info(format!("Undid {label}"));
+                self.remember_node_colors(true);
             }
             Err(message) if !message.is_empty() => self.error(message),
             Err(_) => self.info("Nothing to undo"),
@@ -3061,6 +3128,7 @@ impl App {
                 }
                 self.sync_editor_layout();
                 self.info(format!("Redid {label}"));
+                self.remember_node_colors(false);
             }
             Err(message) if !message.is_empty() => self.error(message),
             Err(_) => self.info("Nothing to redo"),
@@ -3282,29 +3350,7 @@ impl App {
             Mode::Normal => self.handle_normal_mouse(event),
             Mode::ContextMenu(_) => self.handle_context_mouse(event),
             Mode::MoveMove(_) => self.handle_move_mouse(event),
-            Mode::Prompt(state)
-                if state.suggestions.is_some()
-                    && matches!(
-                        event.kind,
-                        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-                    ) =>
-            {
-                let code = if event.kind == MouseEventKind::ScrollDown {
-                    KeyCode::Down
-                } else {
-                    KeyCode::Up
-                };
-                self.handle_key(KeyEvent::new(code, KeyModifiers::NONE))
-            }
-            Mode::Prompt(_) | Mode::Export(_) | Mode::Help(_) => {
-                self.handle_dialog_mouse(event);
-                true
-            }
-            Mode::Description(_) => {
-                self.handle_dialog_mouse(event);
-                true
-            }
-            Mode::Confirm(_) | Mode::ColorPicker(_) | Mode::ThemePicker(_) | Mode::Settings(_) => {
+            _ => {
                 self.handle_dialog_mouse(event);
                 true
             }
@@ -3312,6 +3358,25 @@ impl App {
     }
 
     fn handle_dialog_mouse(&mut self, event: MouseEvent) {
+        if matches!(
+            event.kind,
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+        ) {
+            let scrollable = match &self.mode {
+                Mode::Prompt(state) => state.suggestions.is_some(),
+                Mode::ColorPicker(state) => state.slot == ColorSlot::Recently,
+                _ => false,
+            };
+            if scrollable {
+                let code = if event.kind == MouseEventKind::ScrollDown {
+                    KeyCode::Down
+                } else {
+                    KeyCode::Up
+                };
+                self.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+            }
+            return;
+        }
         if !matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) {
             return;
         }
@@ -3328,9 +3393,8 @@ impl App {
             UiHit::Row(index) => self.activate_dialog_row(index),
             UiHit::ColorSlot(slot) => {
                 if let Mode::ColorPicker(state) = &mut self.mode {
-                    state.slot = slot;
+                    state.select_slot(slot);
                     state.focus = ColorFocus::Palette;
-                    state.error = None;
                 }
             }
             _ => {}
@@ -4657,6 +4721,140 @@ mod tests {
     }
 
     #[test]
+    fn recent_colors_keep_one_complete_style_per_node_across_picker_sessions() {
+        let (mut app, dir, root, _, auth) = rich_app();
+        let map_id = app.editor.as_ref().unwrap().map.id;
+        app.handle_key(key(KeyCode::Char('c')));
+        app.handle_key(key(KeyCode::Left));
+        render(&mut app, 80, 24);
+        assert!(hit_point(&app, UiHit::ColorSlot(ColorSlot::Recently)).is_some());
+        assert!(hit_point(&app, UiHit::Row(0)).is_none());
+        app.handle_key(key(KeyCode::Esc));
+
+        for (slot, value) in [
+            (ColorSlot::Foreground, "#123abc"),
+            (ColorSlot::Background, "#214365"),
+            (ColorSlot::Border, "#fedcba"),
+            (ColorSlot::Connection, "#eeee11"),
+        ] {
+            app.handle_key(key(KeyCode::Char('c')));
+            let Mode::ColorPicker(picker) = &app.mode else {
+                panic!("color picker")
+            };
+            let mut current = picker.slot;
+            while current != slot {
+                app.handle_key(key(KeyCode::Right));
+                current = current.next();
+            }
+            app.handle_key(key(KeyCode::Tab));
+            app.handle_key(key(KeyCode::Tab));
+            assert!(app.handle_paste(value.to_owned()));
+            app.handle_key(key(KeyCode::Enter));
+            let style = &app.editor.as_ref().unwrap().map.node(auth).unwrap().style;
+            assert_eq!(
+                app.store.recent_colors().unwrap(),
+                std::slice::from_ref(style)
+            );
+        }
+        let expected = NodeStyle {
+            foreground: NodeColor::parse("#123abc"),
+            background: NodeColor::parse("#214365"),
+            border: NodeColor::parse("#fedcba"),
+            connection: NodeColor::parse("#eeee11"),
+            ..NodeStyle::default()
+        };
+        assert_eq!(
+            app.store.recent_colors().unwrap(),
+            std::slice::from_ref(&expected)
+        );
+        app.dispatch(Action::Undo);
+        assert_eq!(app.store.recent_colors().unwrap()[0].connection, None);
+        app.dispatch(Action::Redo);
+        assert_eq!(
+            app.store.recent_colors().unwrap(),
+            std::slice::from_ref(&expected)
+        );
+
+        let paths = Paths::for_data_dir(dir.path().to_path_buf());
+        let store = Store::new(paths.clone(), 3);
+        let mut reopened = App::new(paths, Config::default(), store, Vec::new()).unwrap();
+        assert!(reopened.open_map_id(map_id));
+        reopened.dispatch(Action::Root);
+        reopened.handle_key(key(KeyCode::Char('c')));
+        let Mode::ColorPicker(picker) = &reopened.mode else {
+            panic!("color picker")
+        };
+        assert_eq!(picker.slot, ColorSlot::Recently);
+        assert_eq!(picker.recent_colors, std::slice::from_ref(&expected));
+        reopened.handle_key(key(KeyCode::Tab));
+        reopened.handle_key(key(KeyCode::Enter));
+        let editor = reopened.editor.as_ref().unwrap();
+        assert_eq!(editor.map.node(root).unwrap().style, expected);
+        assert_eq!(editor.history.undo_len(), 1);
+        assert_eq!(
+            reopened.store.recent_colors().unwrap(),
+            std::slice::from_ref(&expected)
+        );
+        reopened.dispatch(Action::Undo);
+        assert!(reopened
+            .editor
+            .as_ref()
+            .unwrap()
+            .map
+            .root()
+            .style
+            .is_default());
+        assert_eq!(reopened.store.recent_colors().unwrap(), [expected]);
+    }
+
+    #[test]
+    fn recent_colors_reuse_shared_styles_and_select_older_combinations() {
+        let (mut app, _dir, root, alpha, auth) = rich_app();
+        app.editor.as_mut().unwrap().marked.extend([root, auth]);
+        app.dispatch(Action::Color);
+        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Enter));
+        let shared = app.editor.as_ref().unwrap().map.root().style.clone();
+        assert_eq!(
+            app.store.recent_colors().unwrap(),
+            std::slice::from_ref(&shared)
+        );
+        app.dispatch(Action::Escape);
+        app.dispatch(Action::Color);
+        for code in [KeyCode::Right, KeyCode::Tab, KeyCode::Right, KeyCode::Enter] {
+            app.handle_key(key(code));
+        }
+        let newer = app
+            .editor
+            .as_ref()
+            .unwrap()
+            .map
+            .node(auth)
+            .unwrap()
+            .style
+            .clone();
+        assert_eq!(
+            app.store.recent_colors().unwrap(),
+            [newer.clone(), shared.clone()]
+        );
+        app.editor.as_mut().unwrap().selected = alpha;
+        app.dispatch(Action::Color);
+        app.handle_key(key(KeyCode::Down));
+        let Mode::ColorPicker(picker) = &app.mode else {
+            panic!("color picker")
+        };
+        assert_eq!(picker.index, 1);
+        render(&mut app, 80, 24);
+        let row = hit_point(&app, UiHit::Row(1)).unwrap();
+        click(&mut app, row.0, row.1);
+        assert_eq!(
+            app.editor.as_ref().unwrap().map.node(alpha).unwrap().style,
+            shared
+        );
+        assert_eq!(app.store.recent_colors().unwrap(), [shared, newer]);
+    }
+
+    #[test]
     fn custom_swatches_survive_restart_and_only_successful_edits_are_saved() {
         let (mut app, dir, _, _, _) = rich_app();
         let map_id = app.editor.as_ref().unwrap().map.id;
@@ -4667,6 +4865,10 @@ mod tests {
             ("#abcdef", KeyCode::Enter),
         ] {
             app.dispatch(Action::Color);
+            if matches!(&app.mode, Mode::ColorPicker(picker) if picker.slot == ColorSlot::Recently)
+            {
+                app.handle_key(key(KeyCode::Right));
+            }
             app.handle_key(key(KeyCode::Tab));
             app.handle_key(key(KeyCode::Tab));
             assert!(app.handle_paste(value.to_owned()));
@@ -4681,6 +4883,7 @@ mod tests {
         let mut reopened = App::new(paths, Config::default(), store, Vec::new()).unwrap();
         assert!(reopened.open_map_id(map_id));
         reopened.dispatch(Action::Color);
+        reopened.handle_key(key(KeyCode::Right));
         let Mode::ColorPicker(picker) = &reopened.mode else {
             panic!("color picker")
         };
@@ -4734,6 +4937,7 @@ mod tests {
         let fill = hit_point(&app, UiHit::ColorSlot(ColorSlot::Background)).unwrap();
         click(&mut app, fill.0, fill.1);
         assert!(matches!(app.mode, Mode::ColorPicker(_)));
+        render(&mut app, 80, 24);
         let mint = hit_point(&app, UiHit::Row(2)).unwrap();
         click(&mut app, mint.0, mint.1);
         let style = &app.editor.as_ref().unwrap().map.get(auth).unwrap().style;
@@ -4764,6 +4968,7 @@ mod tests {
         assert_eq!(style.foreground, original.foreground);
         app.dispatch(Action::Color);
         for code in [
+            KeyCode::Right,
             KeyCode::Right,
             KeyCode::Right,
             KeyCode::Tab,

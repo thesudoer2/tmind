@@ -6,10 +6,11 @@ use crate::app::{
     ExportField, ExportState, HelpFocus, HelpState, Mode, MoveState, PromptKind, PromptState,
     SettingField, SettingsState, ThemePickerState,
 };
+use crate::commands::ColorSlot;
 use crate::domain::{NamedColor, NodeColor, Rgb};
 use crate::import::suggestions::Suggestions;
 use crate::text::{display_width, truncate_to_width, wrap_text};
-use crate::themes::{Theme, UiTheme};
+use crate::themes::{ColorPair, Theme, UiTheme};
 use crate::ui::help;
 use crate::ui::widgets::{
     button, centered, fill, label, panel, panel_style, put_text, record, single_line_input,
@@ -17,6 +18,8 @@ use crate::ui::widgets::{
 };
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use std::path::PathBuf;
 
@@ -626,9 +629,24 @@ fn color_picker(
     );
     if matches!(state.target, crate::app::ColorTarget::Node(_)) {
         let mut x = inner.x;
-        for slot in crate::commands::ColorSlot::ALL {
-            let text = format!(" {} ", slot.label());
-            let width = display_width(&text) as u16;
+        let padding = if inner.width >= 47 { " " } else { "" };
+        let slots =
+            ColorSlot::ALL.map(|slot| (slot, format!("{padding}{}{padding}", slot.label())));
+        let mut visible = slots.as_slice();
+        let mut needed = 0;
+        for (slot, text) in &slots {
+            needed += text.len() + 1;
+            if *slot == state.slot {
+                break;
+            }
+        }
+        while needed > usize::from(inner.width) + 1 && visible.len() > 1 {
+            needed -= visible[0].1.len() + 1;
+            visible = &visible[1..];
+        }
+        for (slot, text) in visible {
+            let slot = *slot;
+            let width = display_width(text) as u16;
             if x + width > inner.x + inner.width {
                 break;
             }
@@ -641,7 +659,7 @@ fn color_picker(
             let selected = state.slot == slot;
             let focused = selected && state.focus == ColorFocus::Slot;
             frame.render_widget(
-                ratatui::widgets::Paragraph::new(text).style(if selected {
+                Paragraph::new(text.as_str()).style(if selected {
                     Style::default()
                         .fg(theme.on_selection)
                         .bg(theme.selection_bg)
@@ -669,6 +687,142 @@ fn color_picker(
         );
     }
 
+    let cursor = if state.slot == ColorSlot::Recently {
+        recent_color_list(frame, inner, state, theme, hits);
+        None
+    } else {
+        color_swatches(app, frame, area, inner, state, hits)
+    };
+    if let Some(error) = &state.error {
+        error_line(
+            frame,
+            inner,
+            rect.y + rect.height.saturating_sub(4),
+            error,
+            theme,
+        );
+    }
+    buttons_row(
+        frame,
+        Rect {
+            x: inner.x,
+            y: rect.y + rect.height.saturating_sub(2),
+            width: inner.width,
+            height: 1,
+        },
+        "Apply",
+        "Cancel",
+        theme,
+        hits,
+        state.slot != ColorSlot::Recently || !state.recent_colors.is_empty(),
+    );
+    cursor
+}
+
+fn recent_color_list(
+    frame: &mut Frame,
+    inner: Rect,
+    state: &ColorPickerState,
+    theme: &UiTheme,
+    hits: &mut Vec<(Rect, UiHit)>,
+) {
+    let hint = if state.recent_colors.is_empty() {
+        "Change a node's colors to save a combination."
+    } else if state.focus == ColorFocus::Slot {
+        "← → change slot · Tab choose a combination"
+    } else {
+        "↑ ↓ choose · Enter apply · Tab slots"
+    };
+    label(
+        frame,
+        Rect::new(inner.x, inner.y + 2, inner.width, 1),
+        hint,
+        theme,
+    );
+    if state.recent_colors.is_empty() {
+        return;
+    }
+    let show_values = inner.width >= 41;
+    let column_width = usize::from(inner.width.saturating_sub(10) / 4).max(8);
+    if show_values {
+        let header = format!(
+            "          {:<column_width$}{:<column_width$}{:<column_width$}Line",
+            "Text", "Fill", "Border"
+        );
+        label(
+            frame,
+            Rect::new(inner.x, inner.y + 3, inner.width, 1),
+            &header,
+            theme,
+        );
+    }
+    let first_row = if show_values { 4 } else { 3 };
+    let rows = usize::from(inner.height.saturating_sub(first_row + 3));
+    let start = state.index.saturating_add(1).saturating_sub(rows);
+    for (index, style) in state
+        .recent_colors
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(rows)
+    {
+        let row = Rect::new(
+            inner.x,
+            inner.y + first_row + (index - start) as u16,
+            inner.width,
+            1,
+        );
+        let selected = index == state.index && state.focus == ColorFocus::Palette;
+        let row_style = if selected {
+            Style::default()
+                .fg(theme.on_selection)
+                .bg(theme.selection_bg)
+        } else {
+            panel_style(theme)
+        };
+        let text = style
+            .foreground
+            .map_or(theme.rgb.foreground, NodeColor::rgb);
+        let fill = style
+            .background
+            .map_or_else(|| theme.rgb.pair_for(text).fill, NodeColor::rgb);
+        let (ink, fill) = theme.node_pair(ColorPair { text, fill });
+        let border = style.border.map_or(ink, |color| theme.node_color(color));
+        let line = style
+            .connection
+            .map_or(ink, |color| theme.node_color(color));
+        let mut spans = vec![
+            Span::raw(if selected { "› " } else { "  " }),
+            Span::styled("│", Style::default().fg(border).bg(fill)),
+            Span::styled(" Aa ", Style::default().fg(ink).bg(fill)),
+            Span::styled("│", Style::default().fg(border).bg(fill)),
+            Span::styled("─ ", Style::default().fg(line).bg(theme.surface)),
+        ];
+        if show_values {
+            for color in [
+                style.foreground,
+                style.background,
+                style.border,
+                style.connection,
+            ] {
+                let value = color.map_or_else(|| "Auto".to_string(), |color| color.rgb().hex());
+                spans.push(Span::raw(format!("{value:<column_width$}")));
+            }
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)).style(row_style), row);
+        record(hits, row, UiHit::Row(index));
+    }
+}
+
+fn color_swatches(
+    app: &App,
+    frame: &mut Frame,
+    area: Rect,
+    inner: Rect,
+    state: &ColorPickerState,
+    hits: &mut Vec<(Rect, UiHit)>,
+) -> Option<(u16, u16)> {
+    let theme = &app.ui_theme;
     let hint = match state.focus {
         ColorFocus::Slot => "← → change slot · Tab choose colors",
         ColorFocus::Palette => "Arrows choose · Tab custom color · Enter apply",
@@ -707,8 +861,8 @@ fn color_picker(
             } else {
                 color.label()
             };
-            let pair = if state.slot == crate::commands::ColorSlot::Background {
-                crate::themes::ColorPair {
+            let pair = if state.slot == ColorSlot::Background {
+                ColorPair {
                     text: app.theme.foreground,
                     fill: color.rgb(),
                 }
@@ -746,7 +900,7 @@ fn color_picker(
         state.color(state.index)
     };
     if let Some(color) = preview_color {
-        let preview = if state.slot == crate::commands::ColorSlot::Pair {
+        let preview = if state.slot == ColorSlot::Pair {
             let pair = app.theme.pair_for(color.rgb());
             format!("Text {}   Fill {}", pair.text, pair.fill)
         } else {
@@ -782,29 +936,6 @@ fn color_picker(
         "#rrggbb, blue, orange…",
     );
     record(hits, custom_area, UiHit::Row(state.custom_index()));
-    if let Some(error) = &state.error {
-        error_line(
-            frame,
-            inner,
-            rect.y + rect.height.saturating_sub(4),
-            error,
-            theme,
-        );
-    }
-    buttons_row(
-        frame,
-        Rect {
-            x: inner.x,
-            y: rect.y + rect.height.saturating_sub(2),
-            width: inner.width,
-            height: 1,
-        },
-        "Apply",
-        "Cancel",
-        theme,
-        hits,
-        true,
-    );
     cursor
 }
 
