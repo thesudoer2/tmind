@@ -176,6 +176,8 @@ impl TextArea {
 
     pub fn insert_str(&mut self, value: &str) {
         self.delete_selection();
+        // A zero-length selection must not grow over the newly inserted text.
+        self.clear_selection();
         let value = if self.multiline {
             value.replace("\r\n", "\n").replace('\r', "\n")
         } else {

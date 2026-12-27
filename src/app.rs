@@ -1638,7 +1638,7 @@ impl App {
         if count == 0 {
             self.info(format!("No matches for '{shown_query}'"));
         } else {
-            self.jump_search(1);
+            self.jump_search(0);
         }
         Ok(true)
     }
@@ -4018,6 +4018,37 @@ mod tests {
             .rev()
             .find(|(_, hit)| *hit == wanted)
             .map(|(rect, _)| (rect.x + rect.width / 2, rect.y))
+    }
+
+    #[test]
+    fn slash_search_keeps_the_first_letter_and_opens_the_first_match() {
+        let (mut app, _dir, root, _, _) = rich_app();
+        let editor = app.editor.as_mut().unwrap();
+        editor.search_query.clear();
+        editor.search_hits.clear();
+        editor.map.add_child_direct(root, "Pool").unwrap();
+        let first = editor.map.add_child_direct(root, "Toolbox").unwrap();
+        let second = editor.map.add_child_direct(root, "Tools").unwrap();
+        editor.layout_dirty = true;
+        for ch in "/tool".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        let Mode::Prompt(prompt) = &app.mode else {
+            panic!("search prompt")
+        };
+        assert_eq!(prompt.input.text, "tool");
+        app.handle_key(key(KeyCode::Enter));
+        let editor = app.editor.as_ref().unwrap();
+        assert_eq!(editor.search_query, "tool");
+        assert_eq!(editor.search_hits.len(), 2);
+        assert_eq!(editor.selected, first);
+        app.handle_key(key(KeyCode::F(3)));
+        assert_eq!(app.editor.as_ref().unwrap().selected, second);
+        for ch in "/pool".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.editor.as_ref().unwrap().search_query, "pool");
     }
 
     #[test]
