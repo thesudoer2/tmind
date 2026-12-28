@@ -496,10 +496,16 @@ rustup component add rust-docs
 python3 scripts/release.py 0.5.0
 ```
 
-The script writes the packages and checksums to `target/release-assets/`.
-To publish a prepared version, run `python3 scripts/release.py --publish`
-from `master`. This pushes `master` and the matching tag to `origin` together.
-GitHub Actions publishes the release after the tagged build passes.
+The script writes the Debian package, portable archive, `SHA256SUMS` and
+`RELEASE_NOTES.md` to `target/release-assets/`. The notes list the commits
+and changed files since the preceding version and link to the full GitHub diff.
+
+Run `python3 scripts/release.py --publish` from `master` to publish a prepared
+version. The script pushes `master` and the matching tag together. With an
+authenticated GitHub CLI (`gh`), it uploads both packages and the checksums
+directly. Otherwise, it waits for GitHub Actions to publish the tagged build.
+In both cases it checks that the published release contains the three files
+and notes before reporting success.
 
 ## Known limitations
 
