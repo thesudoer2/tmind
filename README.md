@@ -507,6 +507,11 @@ directly. Otherwise, it waits for GitHub Actions to publish the tagged build.
 In both cases it checks that the published release contains the three files
 and notes before reporting success.
 
+If a local tag for the current version points to an earlier commit, use
+`python3 scripts/release.py --publish --replace-local-tag` to move it to
+`HEAD` after the checks pass. This option requires an unpublished tag that
+exists only in the local repository.
+
 ## Known limitations
 
 - Terminal fonts have a fixed size. At very low zoom, nearby nodes can

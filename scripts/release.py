@@ -207,9 +207,11 @@ def wait_for_workflow(repo, tag):
     raise ValueError(f"Timed out waiting for {tag} at https://github.com/{repo}/actions")
 
 
-def publish(tag, repo, remote, direct):
+def publish(tag, repo, remote, direct, replace_local_tag):
     ref = f"refs/tags/{tag}"
-    if not output("git", "tag", "--list", tag):
+    if replace_local_tag:
+        run("git", "tag", "-f", "-a", tag, "-m", f"tmind {tag}")
+    elif not output("git", "tag", "--list", tag):
         run("git", "tag", "-a", tag, "-m", f"tmind {tag}")
     if tag not in remote:
         run("git", "push", "--atomic", "origin", "HEAD:refs/heads/master", f"{ref}:{ref}")
@@ -226,8 +228,14 @@ def main():
         "--publish", action="store_true",
         help="Push master and the tag, then publish the verified Linux packages and notes",
     )
+    parser.add_argument(
+        "--replace-local-tag", action="store_true",
+        help="With --publish, move an unpublished local tag for the current version to HEAD",
+    )
     parser.add_argument("--from-ci", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.replace_local_tag and not args.publish:
+        parser.error("--replace-local-tag requires --publish")
     current = cargo_version()
     if args.from_ci:
         tag = os.environ.get("GITHUB_REF_NAME")
@@ -254,11 +262,20 @@ def main():
             parser.error("publish from the master branch")
         repo = github_repository()
         remote = remote_tags()
-        if output("git", "tag", "--list", tag):
+        local_tag = output("git", "tag", "--list", tag)
+        if args.replace_local_tag and (not local_tag or tag in remote or version != current):
+            parser.error("--replace-local-tag requires a local-only tag for the current version")
+        if local_tag:
             ref = f"refs/tags/{tag}"
             target = output("git", "rev-parse", f"{ref}^{{commit}}")
-            if version != current or target != output("git", "rev-parse", "HEAD"):
-                parser.error(f"Local tag {tag} points to a different commit")
+            stale = version != current or target != output("git", "rev-parse", "HEAD")
+            if stale and not args.replace_local_tag:
+                message = f"Local tag {tag} points to a different commit."
+                if tag not in remote and version == current:
+                    message += " Use --replace-local-tag to move it to HEAD."
+                parser.error(message)
+            if args.replace_local_tag and not stale:
+                parser.error(f"Local tag {tag} already points to HEAD")
             if tag in remote and output("git", "rev-parse", ref) != remote[tag]:
                 parser.error(f"Remote tag {tag} differs from the local tag")
         elif tag in remote:
@@ -288,7 +305,7 @@ def main():
         )
     write_notes(tag, repo, remote, publishing=args.publish)
     if args.publish:
-        publish(tag, repo, remote, direct)
+        publish(tag, repo, remote, direct, args.replace_local_tag)
     else:
         print(f"Prepared {tag} locally. Use --publish to publish the release.")
 
