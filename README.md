@@ -228,13 +228,20 @@ Mouse capture is enabled by default and can be disabled with `--no-mouse` or
 | Click fold indicator | Fold/unfold |
 | Click notes indicator | Edit notes |
 | Click color chip | Color picker |
-| Drag node onto node | Reparent (validated) |
+| Drag a branch across the root | Switch sides in the Balanced layout |
+| Drag node onto another node | Reparent the subtree |
 | Drag empty canvas | Pan |
 | Scroll | Vertical pan |
 | `Shift`+scroll | Horizontal pan |
 | `Ctrl`+scroll | Zoom in/out around the pointer |
 | Click minimap | Center canvas |
 | Click toolbar/buttons | Run action / confirm / cancel |
+
+In the **Balanced** layout, drag a node to empty space on the opposite side
+of the root or drop it on that half of the root box. Its descendants move
+with it. A nested node becomes a direct child of the root. The status bar
+shows the destination while you drag. Press `u` to undo the whole move.
+tmind saves branch sides with the map and uses them in balanced SVG exports.
 
 Context menus are fully keyboard-navigable: arrows move, `Enter` activates,
 `Esc` closes. Dialogs use `Tab`/`Shift+Tab` for focus, arrows to change values,
@@ -400,7 +407,7 @@ home directory and `../` to browse the parent directory.
 | Plain text | — | Yes | Human-readable tree outline. |
 | Mermaid | — | Yes | `mindmap` syntax. |
 | Graphviz DOT | — | Yes | Directed graph with styling. |
-| FreeMind `.mm` | Yes | Yes | Preserves notes, colors, and fold state. |
+| FreeMind `.mm` | Yes | Yes | Preserves notes, colors, fold state, and root branch sides. |
 | SVG | — | Yes | Native vector rendering with theme and layout options. |
 
 Import detects `.json`, `.md`/`.markdown`/`.txt`, and `.mm`, sniffing content

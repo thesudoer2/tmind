@@ -1,6 +1,6 @@
 //! FreeMind `.mm` XML export.
 
-use crate::domain::MindMap;
+use crate::domain::{BranchSide, MindMap};
 use crate::text::xml_escape;
 use uuid::Uuid;
 
@@ -11,6 +11,13 @@ fn node_xml(node: &crate::domain::Node, map: &MindMap, depth: usize) -> String {
     out.push_str("<node TEXT=\"");
     out.push_str(&xml_escape(&node.title));
     out.push('"');
+    if node.parent_id == Some(map.root_id) {
+        match node.branch_side {
+            Some(BranchSide::Left) => out.push_str(" POSITION=\"left\""),
+            Some(BranchSide::Right) => out.push_str(" POSITION=\"right\""),
+            None => {}
+        }
+    }
     if let Some(color) = node.style.foreground {
         out.push_str(&format!(" COLOR=\"{}\"", color.rgb().hex()));
     }

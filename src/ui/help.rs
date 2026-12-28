@@ -57,6 +57,11 @@ pub fn entries(app: &App) -> Vec<HelpEntry> {
         ("Ctrl+Wheel", "Zoom around the pointer", "Mouse"),
         ("Drag empty canvas", "Pan the canvas", "Mouse"),
         (
+            "Drag across root",
+            "Drop on empty space or the other half of the root to switch sides in Balanced layout",
+            "Mouse",
+        ),
+        (
             "Drag node onto node",
             "Reparent a subtree (invalid targets are red)",
             "Mouse",

@@ -4,6 +4,14 @@ use super::style::NodeStyle;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// Horizontal placement of a root branch in the balanced layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BranchSide {
+    Left,
+    Right,
+}
+
 /// A single mind-map node. Parent/child links are stored as stable UUIDs and
 /// are only mutated through [`super::MindMap`] APIs or reversible commands.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -13,6 +21,9 @@ pub struct Node {
     pub parent_id: Option<Uuid>,
     #[serde(default)]
     pub children: Vec<Uuid>,
+    /// Preferred side when attached to the root. Unspecified branches auto-balance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_side: Option<BranchSide>,
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
@@ -28,6 +39,7 @@ impl Node {
             id: Uuid::new_v4(),
             parent_id: None,
             children: Vec::new(),
+            branch_side: None,
             title: title.into(),
             description: None,
             style: NodeStyle::default(),

@@ -4,14 +4,17 @@
 //! opening) funnels through this module. Rendering lives in [`crate::ui`] and
 //! only reads application state.
 
-use crate::commands::operations::{apply_node_style, set_colors_with_fill};
+use crate::commands::operations::{apply_node_style, place_branch, set_colors_with_fill};
 use crate::commands::{
     create_child, create_sibling, delete_node, duplicate_node, edit_description, edit_title,
     expand_to_depth, history, move_node, paste_subtree, reorder_sibling, reveal_ancestors,
     set_all_folded, set_collapsed_branch, set_colors, toggle_fold, ColorSlot, EditCommand,
 };
 use crate::config::{Config, Paths};
-use crate::domain::{MindMap, NamedColor, NodeColor, NodeStyle, Rgb, SearchHit, SubtreeSnapshot};
+use crate::domain::{
+    BranchSide, LayoutKind, MindMap, NamedColor, NodeColor, NodeStyle, Rgb, SearchHit,
+    SubtreeSnapshot,
+};
 use crate::editing::TextArea;
 use crate::error::{AppError, Result};
 use crate::export::{
@@ -283,6 +286,11 @@ impl EditorState {
 
     pub fn refresh_layout(&mut self, config: &Config) {
         self.marked.retain(|id| self.map.contains(*id));
+        let previous = self
+            .layout
+            .get(self.selected)
+            .zip(self.layout.get(self.map.root_id))
+            .map(|(node, root)| (node.side, root.rect.center()));
         let sizer = TerminalSizer::from_config(config, self.detail);
         self.layout = crate::layout::compute_layout(&self.map, self.map.layout, &sizer);
         self.layout_dirty = false;
@@ -295,6 +303,22 @@ impl EditorState {
                 self.viewport.center_on(&root.rect);
             }
             self.center_pending = false;
+        } else if self.map.layout == LayoutKind::Balanced {
+            // Moving the outermost branch changes the layout origin. Keep the
+            // root under the same screen cell as the branch crosses it.
+            if let Some((side, (x, y))) = previous {
+                let changed = self
+                    .layout
+                    .get(self.selected)
+                    .is_some_and(|node| node.depth > 0 && node.side != side);
+                if let Some(root) = self.layout.get(self.map.root_id).filter(|_| changed) {
+                    let (old_x, old_y) = self.viewport.project(x, y);
+                    let (new_x, new_y) = self
+                        .viewport
+                        .project(root.rect.center_x(), root.rect.center_y());
+                    self.viewport.pan(new_x - old_x, new_y - old_y);
+                }
+            }
         }
         self.reveal_selection();
     }
@@ -858,10 +882,16 @@ pub enum Mode {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub enum NodeDropTarget {
+    Parent(Uuid),
+    Branch(BranchSide),
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct NodeDragState {
     pub node: Uuid,
     pub active: bool,
-    pub target: Option<Uuid>,
+    pub target: Option<NodeDropTarget>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3776,12 +3806,9 @@ impl App {
             }
             MouseEventKind::Drag(MouseButton::Left) => {
                 if let Some(mut drag) = self.node_drag {
+                    self.click.reset();
                     drag.active = true;
-                    let hit = crate::ui::widgets::hit_at(&self.ui_hits, event.column, event.row);
-                    drag.target = match hit {
-                        Some(UiHit::Node(id, _)) => Some(id),
-                        _ => None,
-                    };
+                    drag.target = self.node_drop_target(drag.node, event);
                     self.node_drag = Some(drag);
                 } else if let Some(pan) = self.pan_drag {
                     if let Some(editor) = self.editor.as_mut() {
@@ -3795,7 +3822,7 @@ impl App {
             MouseEventKind::Up(MouseButton::Left) => {
                 if let Some(drag) = self.node_drag.take() {
                     if drag.active {
-                        if let Some(target) = drag.target {
+                        if let Some(target) = self.node_drop_target(drag.node, event) {
                             self.drop_node(drag.node, target);
                         }
                     }
@@ -3869,32 +3896,70 @@ impl App {
             .center_on(&crate::layout::CellRect::new(cx as i32, cy as i32, 1, 1));
     }
 
-    fn drop_node(&mut self, node: Uuid, target: Uuid) {
-        if node == target {
-            return;
+    fn node_drop_target(&self, node: Uuid, event: MouseEvent) -> Option<NodeDropTarget> {
+        let editor = self.editor.as_ref()?;
+        let root = editor.map.root_id;
+        if node == root {
+            return None;
         }
-        let result = {
-            let Some(editor) = self.editor.as_ref() else {
-                return;
-            };
-            if editor.map.is_descendant_of(target, node) {
-                self.error("Cannot move a node into one of its descendants");
-                return;
-            }
-            let index = editor
-                .map
-                .children(target)
-                .map(|children| children.len())
-                .unwrap_or(0);
-            move_node(&editor.map, node, target, index)
+        let hit = crate::ui::widgets::hit_at(&self.ui_hits, event.column, event.row)?;
+        let on_root = match hit {
+            UiHit::Node(id, _) if id != root => return Some(NodeDropTarget::Parent(id)),
+            UiHit::Node(_, _) => true,
+            UiHit::Canvas => false,
+            _ => return None,
         };
+        if editor.map.layout != LayoutKind::Balanced {
+            return on_root.then_some(NodeDropTarget::Parent(root));
+        }
+
+        // Compare in projected coordinates so panning, zoom and clipping all
+        // use the same root position as the canvas renderer.
+        let root_rect = editor.viewport.project_rect(&editor.layout.get(root)?.rect);
+        let x = editor.viewport.x + i32::from(event.column) - i32::from(editor.canvas_area.x);
+        let side = match x.cmp(&root_rect.center_x()) {
+            std::cmp::Ordering::Less => BranchSide::Left,
+            std::cmp::Ordering::Greater => BranchSide::Right,
+            std::cmp::Ordering::Equal => return on_root.then_some(NodeDropTarget::Parent(root)),
+        };
+        let current = editor.layout.get(node)?.side.branch_side()?;
+        if side == current && (!on_root || editor.map.parent(node) == Some(root)) {
+            return None;
+        }
+        Some(NodeDropTarget::Branch(side))
+    }
+
+    fn drop_node(&mut self, node: Uuid, target: NodeDropTarget) {
+        let Some(editor) = self.editor.as_ref() else {
+            return;
+        };
+        let result =
+            match target {
+                NodeDropTarget::Parent(parent) => {
+                    if node == parent {
+                        return;
+                    }
+                    let index = editor
+                        .map
+                        .children(parent)
+                        .map_or(0, |children| children.len());
+                    move_node(&editor.map, node, parent, index).map(|command| vec![command])
+                }
+                NodeDropTarget::Branch(side) => {
+                    let displayed =
+                        editor.map.root().children.iter().filter_map(|&id| {
+                            Some((id, editor.layout.get(id)?.side.branch_side()?))
+                        });
+                    place_branch(&editor.map, node, side, displayed)
+                }
+            };
         match result {
-            Ok(command) => {
-                if self.execute_editor("drag and drop move", vec![command], Some(node)) {
-                    self.sync_editor_layout();
+            Ok(commands) if !commands.is_empty() => {
+                if self.execute_editor("drag and drop move", commands, Some(node)) {
                     self.info("Subtree moved");
                 }
             }
+            Ok(_) => {}
             Err(err) => self.error(err.to_string()),
         }
     }
@@ -4089,9 +4154,10 @@ pub const EXPORT_OPTION_LABELS: &[(&str, &str)] = &[
 mod tests {
     use super::*;
     use crate::config::Paths;
-    use crate::domain::{LayoutKind, NamedColor, NodeColor};
+    use crate::domain::{NamedColor, NodeColor};
     use crate::export::{ConnectionStyle, ExportFormat, SvgBackground, SvgScope, SvgThemeChoice};
     use crate::input::Action;
+    use crate::layout::Side;
     use crate::storage::BrokenMap;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
@@ -5281,6 +5347,111 @@ mod tests {
             .is_some());
         app.dispatch(Action::Root);
         assert_eq!(app.editor.as_ref().unwrap().viewport, initial);
+    }
+
+    #[test]
+    fn drag_across_root_moves_the_whole_branch_and_preserves_other_sides() {
+        let (mut app, _dir, root, alpha, auth) = rich_app();
+        render(&mut app, 80, 24);
+        app.dispatch(Action::Fit);
+        render(&mut app, 80, 24);
+        let editor = app.editor.as_ref().unwrap();
+        let original = editor.map.nodes.clone();
+        let map_id = editor.map.id;
+        let beta = editor.map.root().children[1];
+        assert_eq!(editor.layout.get(alpha).unwrap().side, Side::Left);
+        assert_eq!(editor.layout.get(beta).unwrap().side, Side::Right);
+        let center = hit_point(&app, UiHit::Node(root, None)).unwrap();
+        let empty = (center.0 + 10, editor.canvas_area.y);
+        assert_eq!(
+            crate::ui::widgets::hit_at(&app.ui_hits, empty.0, empty.1),
+            Some(UiHit::Canvas)
+        );
+        drag_node(&mut app, alpha, empty);
+        let editor = app.editor.as_ref().unwrap();
+        assert_eq!(editor.history.undo_len(), 1);
+        assert_eq!(editor.selected, alpha);
+        assert_eq!(editor.map.root().children, original[&root].children);
+        assert_eq!(editor.map.parent(auth), Some(alpha));
+        for id in [alpha, auth, beta] {
+            assert_eq!(editor.layout.get(id).unwrap().side, Side::Right);
+        }
+        app.dispatch(Action::Undo);
+        assert_eq!(app.editor.as_ref().unwrap().map.nodes, original);
+        app.dispatch(Action::Redo);
+        assert!(app.save_editor(false));
+        assert!(app.open_map_id(map_id));
+        render(&mut app, 120, 36);
+        let editor = app.editor.as_ref().unwrap();
+        assert_eq!(editor.layout.get(auth).unwrap().side, Side::Right);
+        assert_eq!(
+            editor.map.node(alpha).unwrap().branch_side,
+            Some(BranchSide::Right)
+        );
+
+        app.editor.as_mut().unwrap().viewport.pan(3, -2);
+        render(&mut app, 120, 36);
+        let center = hit_point(&app, UiHit::Node(root, None)).unwrap();
+        drag_node(&mut app, alpha, (center.0 - 2, center.1));
+        render(&mut app, 120, 36);
+        assert_eq!(hit_point(&app, UiHit::Node(root, None)), Some(center));
+        let editor = app.editor.as_ref().unwrap();
+        assert_eq!(editor.layout.get(alpha).unwrap().side, Side::Left);
+        assert_eq!(editor.layout.get(auth).unwrap().side, Side::Left);
+        assert_eq!(editor.layout.get(beta).unwrap().side, Side::Right);
+    }
+
+    fn drag_node(app: &mut App, node: Uuid, destination: (u16, u16)) {
+        let source = hit_point(app, UiHit::Node(node, None)).unwrap();
+        click(app, source.0, source.1);
+        for kind in [
+            MouseEventKind::Drag(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            app.handle_mouse(MouseEvent {
+                kind,
+                column: destination.0,
+                row: destination.1,
+                modifiers: KeyModifiers::NONE,
+            });
+        }
+    }
+
+    #[test]
+    fn nested_drag_to_opposite_side_reparents_once_and_respects_layout_and_node_targets() {
+        let (mut app, _dir, root, alpha, auth) = rich_app();
+        let editor = app.editor.as_mut().unwrap();
+        let child = editor.map.add_child_direct(auth, "Token").unwrap();
+        editor.layout_dirty = true;
+        render(&mut app, 160, 40);
+        app.dispatch(Action::Fit);
+        render(&mut app, 160, 40);
+        let original = app.editor.as_ref().unwrap().map.nodes.clone();
+        let center = hit_point(&app, UiHit::Node(root, None)).unwrap();
+        drag_node(&mut app, auth, (center.0 + 2, center.1));
+        let editor = app.editor.as_ref().unwrap();
+        assert_eq!(editor.map.parent(auth), Some(root));
+        assert_eq!(editor.map.parent(child), Some(auth));
+        assert_eq!(editor.layout.get(child).unwrap().side, Side::Right);
+        assert_eq!(editor.history.undo_len(), 1);
+        app.dispatch(Action::Undo);
+        assert_eq!(app.editor.as_ref().unwrap().map.nodes, original);
+
+        render(&mut app, 160, 40);
+        let beta = original[&root].children[1];
+        let target = hit_point(&app, UiHit::Node(beta, None)).unwrap();
+        drag_node(&mut app, auth, target);
+        assert_eq!(app.editor.as_ref().unwrap().map.parent(auth), Some(beta));
+        app.dispatch(Action::Undo);
+        let editor = app.editor.as_mut().unwrap();
+        editor.map.layout = LayoutKind::LeftToRight;
+        editor.layout_dirty = true;
+        render(&mut app, 160, 40);
+        let center = hit_point(&app, UiHit::Node(root, None)).unwrap();
+        drag_node(&mut app, alpha, (center.0 - 8, 3));
+        let editor = app.editor.as_ref().unwrap();
+        assert_eq!(editor.history.undo_len(), 0);
+        assert_eq!(editor.map.nodes, original);
     }
 
     #[test]

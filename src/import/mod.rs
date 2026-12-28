@@ -1,6 +1,6 @@
 //! Import native JSON, Markdown lists and FreeMind `.mm` files.
 
-use crate::domain::{LayoutKind, MindMap, NamedColor, Node, NodeColor, NodeStyle};
+use crate::domain::{BranchSide, LayoutKind, MindMap, NamedColor, Node, NodeColor, NodeStyle};
 use crate::error::{AppError, Result};
 use crate::storage::MapFile;
 use chrono::Utc;
@@ -228,6 +228,11 @@ fn parse_freemind_node(
         id,
         parent_id: parent,
         children,
+        branch_side: match (depth, xml.attribute("POSITION")) {
+            (1, Some("left")) => Some(BranchSide::Left),
+            (1, Some("right")) => Some(BranchSide::Right),
+            _ => None,
+        },
         title,
         description,
         style,
@@ -496,10 +501,10 @@ mod tests {
 <map version="1.0.1">
   <node TEXT="Root &amp; Center" COLOR="#89b4fa" FOLDED="true">
     <richcontent TYPE="NOTE"><html><body><p>Root note</p><p>Line two</p></body></html></richcontent>
-    <node TEXT="Child one" BACKGROUND_COLOR="#313244">
+    <node TEXT="Child one" BACKGROUND_COLOR="#313244" POSITION="right">
       <node TEXT="Grandchild"/>
     </node>
-    <node TEXT="Child two" COLOR="#a6e3a1"/>
+    <node TEXT="Child two" COLOR="#a6e3a1" POSITION="left"/>
   </node>
 </map>"##
     }
@@ -535,6 +540,16 @@ mod tests {
             })
         );
         assert_eq!(map.children(child.id).unwrap().len(), 1);
+        assert_eq!(child.branch_side, Some(BranchSide::Right));
+        let xml = crate::export::freemind::render(&map);
+        let round_trip = import_str(&xml, ImportFormat::Freemind).unwrap();
+        let sides: Vec<_> = round_trip
+            .root()
+            .children
+            .iter()
+            .map(|&id| round_trip.node(id).unwrap().branch_side)
+            .collect();
+        assert_eq!(sides, [Some(BranchSide::Right), Some(BranchSide::Left)]);
     }
 
     #[test]

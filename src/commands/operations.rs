@@ -3,7 +3,7 @@
 //! Both keyboard and mouse actions ultimately build these commands. A compound
 //! operation (a branch recolor, for example) is executed as one history entry.
 
-use crate::domain::{MindMap, Node, NodeColor, NodeStyle, SubtreeSnapshot};
+use crate::domain::{BranchSide, MindMap, Node, NodeColor, NodeStyle, SubtreeSnapshot};
 use crate::error::{AppError, Result};
 use crate::text::sanitize_single_line;
 use std::collections::{HashMap, HashSet};
@@ -48,6 +48,11 @@ pub enum EditCommand {
         id: Uuid,
         before: bool,
         after: bool,
+    },
+    SetBranchSide {
+        id: Uuid,
+        before: Option<BranchSide>,
+        after: Option<BranchSide>,
     },
     Move {
         id: Uuid,
@@ -203,6 +208,14 @@ impl EditCommand {
                 map.touch();
                 Ok(())
             }
+            EditCommand::SetBranchSide { id, after, .. } => {
+                if map.parent(*id) != Some(map.root_id) {
+                    return Err(AppError::invalid("only root branches can change sides"));
+                }
+                map.node_mut(*id)?.branch_side = *after;
+                map.touch();
+                Ok(())
+            }
             EditCommand::Move {
                 id,
                 old_parent,
@@ -305,6 +318,11 @@ impl EditCommand {
                 before: *after,
                 after: *before,
             },
+            EditCommand::SetBranchSide { id, before, after } => EditCommand::SetBranchSide {
+                id: *id,
+                before: *after,
+                after: *before,
+            },
             EditCommand::Move {
                 id,
                 old_parent,
@@ -337,6 +355,7 @@ impl EditCommand {
             EditCommand::EditDescription { .. } => "edit description",
             EditCommand::SetStyle { .. } => "change color",
             EditCommand::SetCollapsed { .. } => "fold",
+            EditCommand::SetBranchSide { .. } => "move branch",
             EditCommand::Move { .. } => "move node",
         }
     }
@@ -769,6 +788,32 @@ pub fn move_node(
         new_parent,
         new_index,
     })
+}
+
+/// Place a subtree on a chosen side, keeping other automatic branches on
+/// their displayed sides. A nested subtree first becomes a child of the root.
+pub(crate) fn place_branch(
+    map: &MindMap,
+    id: Uuid,
+    side: BranchSide,
+    displayed: impl IntoIterator<Item = (Uuid, BranchSide)>,
+) -> Result<Vec<EditCommand>> {
+    let mut commands = Vec::new();
+    if map.parent(id) != Some(map.root_id) {
+        commands.push(move_node(map, id, map.root_id, map.root().children.len())?);
+    }
+    let siblings = displayed.into_iter().filter(|(other, _)| *other != id);
+    for (branch, side) in siblings.chain(std::iter::once((id, side))) {
+        let before = map.node(branch)?.branch_side;
+        if before != Some(side) {
+            commands.push(EditCommand::SetBranchSide {
+                id: branch,
+                before,
+                after: Some(side),
+            });
+        }
+    }
+    Ok(commands)
 }
 
 /// Move a node up or down among its siblings.

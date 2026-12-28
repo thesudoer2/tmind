@@ -569,6 +569,7 @@ impl MindMap {
             if let Some(mut node) = self.get(*node_id).cloned() {
                 if *node_id == id {
                     node.parent_id = None;
+                    node.branch_side = None;
                 }
                 node.children.retain(|child| ids.contains(child));
                 nodes.insert(*node_id, node);

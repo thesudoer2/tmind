@@ -1,6 +1,6 @@
 //! Terminal canvas: spatial node drawing, connections, hit regions and minimap.
 
-use crate::app::{App, EditorState, Mode};
+use crate::app::{App, EditorState, Mode, NodeDropTarget};
 use crate::domain::MindMap;
 use crate::layout::{
     CellRect, LayoutNode, MeasureContext, MeasuredNode, NodeIndicator, NodeSizer, Viewport,
@@ -593,6 +593,10 @@ pub fn render(
     let buf = frame.buffer_mut();
     let search_ids: HashSet<Uuid> = editor.search_hits.iter().map(|hit| hit.id).collect();
     let drag = app.node_drag.filter(|drag| drag.active);
+    let drag_target = drag.and_then(|drag| match drag.target? {
+        NodeDropTarget::Parent(id) => Some(id),
+        NodeDropTarget::Branch(_) => Some(editor.map.root_id),
+    });
     let move_state = match &app.mode {
         Mode::MoveMove(state) => Some(*state),
         _ => None,
@@ -644,7 +648,6 @@ pub fn render(
         );
         let selected = id == editor.selected;
         let mut has_hit = search_ids.contains(&id);
-        let drag_target = drag.and_then(|drag| drag.target);
         let mut drag_invalid = false;
         if let Some(target) = drag_target {
             if target == id {

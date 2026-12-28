@@ -1,6 +1,7 @@
 //! Editor chrome (header, toolbar, canvas, notes panel and footer).
 
-use crate::app::{App, Mode, NoticeLevel};
+use crate::app::{App, Mode, NodeDropTarget, NoticeLevel};
+use crate::domain::BranchSide;
 use crate::input::Action;
 use crate::text::{display_width, truncate_to_width, wrap_text};
 use crate::ui::canvas;
@@ -407,6 +408,21 @@ fn draw_status(app: &App, frame: &mut Frame, area: Rect) {
             .add_modifier(Modifier::BOLD),
     );
     let mut x = area.x + 2 + mode.len() as u16;
+    if let Some(NodeDropTarget::Branch(side)) = app.node_drag.and_then(|drag| drag.target) {
+        let text = match side {
+            BranchSide::Left => "  ← Drop to move branch left",
+            BranchSide::Right => "  Drop to move branch right →",
+        };
+        put_text(
+            frame.buffer_mut(),
+            area,
+            x,
+            area.y,
+            text,
+            Style::default().fg(theme.success).bg(theme.surface_alt),
+        );
+        return;
+    }
     if let Some(notice) = &app.notice {
         let color = match notice.level {
             NoticeLevel::Info => theme.accent,

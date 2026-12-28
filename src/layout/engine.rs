@@ -5,7 +5,7 @@
 //! units) renderers, satisfying the shared-layout architecture.
 
 use super::geometry::{CellRect, Side};
-use crate::domain::{LayoutKind, MindMap, Node};
+use crate::domain::{BranchSide, LayoutKind, MindMap, Node};
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -411,27 +411,35 @@ impl<'a> Engine<'a> {
         if children.is_empty() {
             return;
         }
-        let mut left: Vec<Uuid> = Vec::new();
-        let mut right: Vec<Uuid> = Vec::new();
+        let mut left = Vec::new();
+        let mut right = Vec::new();
         let mut left_height = 0u32;
         let mut right_height = 0u32;
+        // Reserve space for explicit choices before assigning automatic branches.
+        // Including one trailing gap on both sides preserves the usual height comparison.
+        let height = |id: &Uuid| self.heights[id].saturating_add(self.sizer.vertical_gap());
+        let preferred = |id: &Uuid| self.map.nodes[id].branch_side;
+        for child in &children {
+            match preferred(child) {
+                Some(BranchSide::Left) => left_height = left_height.saturating_add(height(child)),
+                Some(BranchSide::Right) => {
+                    right_height = right_height.saturating_add(height(child))
+                }
+                None => {}
+            }
+        }
         for child in children {
-            let height = self.heights.get(&child).copied().unwrap_or(1);
-            if children_len(&left) == 0 && children_len(&right) == 0 {
-                left.push(child);
-                left_height = height;
-            } else if left_height <= right_height {
-                if !left.is_empty() {
-                    left_height = left_height.saturating_add(self.sizer.vertical_gap());
+            match preferred(&child) {
+                Some(BranchSide::Left) => left.push(child),
+                Some(BranchSide::Right) => right.push(child),
+                None if left_height <= right_height => {
+                    left.push(child);
+                    left_height = left_height.saturating_add(height(&child));
                 }
-                left.push(child);
-                left_height = left_height.saturating_add(height);
-            } else {
-                if !right.is_empty() {
-                    right_height = right_height.saturating_add(self.sizer.vertical_gap());
+                None => {
+                    right.push(child);
+                    right_height = right_height.saturating_add(height(&child));
                 }
-                right.push(child);
-                right_height = right_height.saturating_add(height);
             }
         }
         self.place_side(&left, root, true);
@@ -652,10 +660,6 @@ impl<'a> Engine<'a> {
             root: self.map.root_id,
         }
     }
-}
-
-fn children_len(children: &[Uuid]) -> usize {
-    children.len()
 }
 
 fn dedup(points: Vec<(i32, i32)>) -> Vec<(i32, i32)> {

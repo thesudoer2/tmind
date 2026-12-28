@@ -1,5 +1,6 @@
 //! Integer geometry shared by terminal rendering, hit testing and SVG export.
 
+use crate::domain::BranchSide;
 use serde::{Deserialize, Serialize};
 
 /// A rectangle in logical canvas units (terminal cells or SVG pixels).
@@ -82,6 +83,14 @@ pub enum Side {
 impl Side {
     pub fn is_left(self) -> bool {
         matches!(self, Side::Left)
+    }
+
+    pub fn branch_side(self) -> Option<BranchSide> {
+        match self {
+            Side::Left => Some(BranchSide::Left),
+            Side::Right => Some(BranchSide::Right),
+            Side::Bottom => None,
+        }
     }
 }
 

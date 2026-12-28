@@ -5,5 +5,5 @@ pub mod node;
 pub mod style;
 
 pub use mind_map::{LayoutKind, MindMap, SearchHit, SubtreeSnapshot};
-pub use node::Node;
+pub use node::{BranchSide, Node};
 pub use style::{NamedColor, NodeColor, NodeStyle, Rgb};
